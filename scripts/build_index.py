@@ -33,6 +33,11 @@ def load_entries(root):
             "type": fm.get("type", ""),
             "subject": fm.get("subject", ""),
             "for": fm.get("for", ""),
+            "depth": fm.get("depth", "surface"),
+            "pin": str(fm.get("pin", "")).lower() == "true",
+            "ttl_days": int(fm["ttl_days"]) if str(
+                fm.get("ttl_days", "")).isdigit() else None,
+            "locked": str(fm.get("locked", "")).lower() == "true",
             "updated": fm.get("updated", ""),
             "salience": int(fm.get("salience", 1) or 1),
             "status": fm.get("status", "active"),

@@ -21,6 +21,7 @@ REQUIRED = ["id", "type", "subject", "updated", "salience", "status",
             "related"]
 TYPES = {"fact", "episode", "intention"}
 STATUSES = {"active", "done", "dropped"}
+DEPTHS = {"surface", "settled", "core"}
 
 
 def main():
@@ -70,6 +71,19 @@ def main():
                     date.fromisoformat(str(upd))
                 except ValueError:
                     failures.append(f"{label}: updated '{upd}' is invalid")
+        if fm.get("depth") and fm["depth"] not in DEPTHS:
+            failures.append(f"{label}: unknown depth '{fm['depth']}'")
+        if fm.get("ttl_days") is not None:
+            try:
+                if int(fm["ttl_days"]) <= 0:
+                    failures.append(f"{label}: ttl_days must be positive")
+            except (TypeError, ValueError):
+                failures.append(
+                    f"{label}: ttl_days '{fm['ttl_days']}' is not an int")
+        for flag in ("pin", "locked"):
+            if flag in fm and str(fm[flag]).lower() not in ("true",
+                                                            "false"):
+                failures.append(f"{label}: {flag} must be true/false")
         for rel in fm.get("related", []) or []:
             pending_related.append((label, rel))
         if not 50 <= len(body) <= 500:

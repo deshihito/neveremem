@@ -119,6 +119,76 @@ def test_multi_mention_trigger(tmp_path):
     assert "誕生日が近い" not in r.stdout
 
 
+PERSONA = ROOT / "examples" / "persona"
+
+
+def make_persona_repo(tmp_path):
+    repo = tmp_path / "mem-persona"
+    (repo / "entries").mkdir(parents=True)
+    for src in (PERSONA / "entries").glob("*.md"):
+        shutil.copy(src, repo / "entries" / src.name)
+    assert run("build_index.py", repo).returncode == 0
+    return repo
+
+
+def test_core_entries_fused_into_one_paragraph(tmp_path):
+    repo = make_persona_repo(tmp_path)
+    r = run("inject.py", repo, "--today", "2026-12-06")
+    assert r.returncode == 0
+    first_block = r.stdout.split("\n\n")[0]
+    # both core bodies are in the first block with no separation
+    assert "私はこのチャンネルの住人だ" in first_block
+    assert "このチャンネルはゲーム好きが集まる場所だ" in first_block
+    assert "言う。このチャンネルは" in first_block  # directly fused
+
+
+def test_ttl_expires_mood(tmp_path):
+    repo = make_persona_repo(tmp_path)
+    fresh = run("inject.py", repo, "--today", "2026-12-06")
+    assert "今日は少し浮かれている" in fresh.stdout
+    stale = run("inject.py", repo, "--today", "2026-12-09")
+    assert "今日は少し浮かれている" not in stale.stdout
+    # pinned grown self-knowledge has no ttl and stays
+    assert "辛い食べ物の話になると" in stale.stdout
+
+
+def test_relations_eligibility(tmp_path):
+    repo = make_persona_repo(tmp_path)
+    # bob is a party to rel-alice-bob: fires on a game keyword
+    r = run("inject.py", repo, "--with", "user:bob",
+            "--today", "2026-12-06", "ゲーム")
+    assert "alice と bob は仲がいい" in r.stdout
+    # rel-self-alice is not bob's business without a mention of alice
+    assert "距離が縮まってきている" not in r.stdout
+    # naming alice makes both relationship entries eligible
+    r2 = run("inject.py", repo, "--with", "user:bob",
+             "--today", "2026-12-06", "alice")
+    assert "距離が縮まってきている" in r2.stdout
+    assert "alice と bob は仲がいい" in r2.stdout
+
+
+def test_decay_settles_depth_without_touching_salience(tmp_path):
+    repo = make_repo(tmp_path)
+    r = run("decay.py", repo, "--today", "2027-01-10")
+    assert r.returncode == 0, r.stdout
+    text = (repo / "entries" / "counterpart-likes-spicy.md").read_text(
+        encoding="utf-8")
+    assert "depth: settled" in text
+    assert "salience: 3" in text  # fact salience decays only per 90 days
+
+
+def test_decay_never_touches_locked(tmp_path):
+    repo = make_persona_repo(tmp_path)
+    before = (repo / "entries" / "self-core-stance.md").read_text(
+        encoding="utf-8")
+    r = run("decay.py", repo, "--today", "2028-01-01")
+    assert r.returncode == 0, r.stdout
+    after = (repo / "entries" / "self-core-stance.md").read_text(
+        encoding="utf-8")
+    assert before == after
+    assert (repo / "entries" / "self-core-stance.md").exists()
+
+
 def test_validate_detects_dangling_related(tmp_path):
     repo = make_repo(tmp_path)
     target = repo / "entries" / "counterpart-likes-spicy.md"

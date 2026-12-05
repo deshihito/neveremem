@@ -6,9 +6,15 @@ Usage: python3 scripts/decay.py <memory-repo> [--today YYYY-MM-DD]
 
 Rules (days since `updated`, untouched entries only - this script is the
 only writer here, so age is measured from `updated`):
+- any type: ttl_days passed -> move to archive/.
 - episode: salience -1 per full 30 days; at 0 or below, move to archive/.
-- fact: salience -1 per full 90 days, floor 1. Facts are never archived.
+- fact: salience -1 per full 90 days, floor 1. Facts are never archived
+  by age alone.
 - intention: status done/dropped -> move to archive/ immediately.
+- depth: fact/episode at surface depth settle after 30 days untouched
+  (depth -> settled; salience, i.e. how strongly it acts, is unchanged -
+  only how readily it surfaces drops).
+- locked entries are never touched.
 Archived files keep their file names. After a real run, re-run
 build_index.py to refresh the index.
 
@@ -47,6 +53,9 @@ def main():
     changed, archived, kept = [], [], 0
     for path in sorted(entries_dir.glob("*.md")):
         fm, body = parse_entry(path.read_text(encoding="utf-8"))
+        if str(fm.get("locked", "")).lower() == "true":
+            kept += 1
+            continue
         etype = fm.get("type", "")
         status = fm.get("status", "active")
         try:
@@ -59,7 +68,10 @@ def main():
 
         move = False
         new_salience = salience
-        if etype == "intention" and status in ("done", "dropped"):
+        ttl = fm.get("ttl_days")
+        if ttl is not None and str(ttl).isdigit() and age > int(ttl):
+            move = True
+        elif etype == "intention" and status in ("done", "dropped"):
             move = True
         elif etype == "episode":
             new_salience = salience - age // 30
@@ -68,16 +80,27 @@ def main():
         elif etype == "fact":
             new_salience = max(1, salience - age // 90)
 
+        depth = fm.get("depth", "surface")
+        new_depth = depth
+        if (not move and etype in ("fact", "episode")
+                and depth == "surface" and age >= 30):
+            new_depth = "settled"
+
         if move:
             archived.append(path.name)
             if not dry_run:
                 archive_dir.mkdir(exist_ok=True)
                 path.rename(archive_dir / path.name)
-        elif new_salience != salience:
-            changed.append(f"{path.name}: salience {salience} -> "
-                           f"{new_salience}")
+        elif new_salience != salience or new_depth != depth:
+            notes = []
+            if new_salience != salience:
+                notes.append(f"salience {salience} -> {new_salience}")
+            if new_depth != depth:
+                notes.append(f"depth {depth} -> {new_depth}")
+            changed.append(f"{path.name}: " + ", ".join(notes))
             if not dry_run:
                 fm["salience"] = new_salience
+                fm["depth"] = new_depth
                 path.write_text(dump_entry(fm, body), encoding="utf-8")
         else:
             kept += 1

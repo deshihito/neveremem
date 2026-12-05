@@ -43,8 +43,12 @@ LLM に長期記憶を持たせるための構造仕様。
   - `decay.py` — 減衰と archive 移動（日付と salience だけから決定的に計算する）
 - `multi.md` — 複数想定プロファイル（複数の人がいる場での subject の取り方と
   注入時の audience フィルタ）
+- `emotion.md` / `relations.md` / `self.md` — 任意プロファイル
+  （感情・人物関係・自己設定。いずれもプロンプトへの追加はなく、
+  エントリの置き方と既存フィールドだけで実現する）
 - `examples/mini/` — エントリ6件の実例リポジトリ
 - `examples/multi/` — 複数想定の実例（2人のユーザーがいるチャンネルの記憶）
+- `examples/persona/` — ペルソナ向けプロファイルの実例（核の層・気分・関係）
 - `tests/` — スクリプトの end-to-end テスト（`python3 -m pytest tests/ -q`）
 
 統合（書き側）はモデルが `PROMPT.md` の書き側プロンプトでエントリを編集し、
