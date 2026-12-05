@@ -13,8 +13,8 @@ Standard library only.
 """
 import re
 
-FIELD_ORDER = ["id", "type", "subject", "updated", "salience", "status",
-               "related"]
+FIELD_ORDER = ["id", "type", "subject", "for", "updated", "salience",
+               "status", "related"]
 
 
 def parse_entry(text):

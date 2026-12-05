@@ -78,6 +78,47 @@ def test_decay_archives_old_episode(tmp_path):
     assert (repo / "entries" / "counterpart-likes-spicy.md").exists()
 
 
+MULTI = ROOT / "examples" / "multi"
+
+
+def make_multi_repo(tmp_path):
+    repo = tmp_path / "mem-multi"
+    (repo / "entries").mkdir(parents=True)
+    for src in (MULTI / "entries").glob("*.md"):
+        shutil.copy(src, repo / "entries" / src.name)
+    assert run("build_index.py", repo).returncode == 0
+    return repo
+
+
+def test_multi_no_leak_to_other_user(tmp_path):
+    repo = make_multi_repo(tmp_path)
+    r = run("inject.py", repo, "--with", "user:bob", "辛い")
+    assert r.returncode == 0
+    # bob gets neither alice's fact nor the intention directed at alice
+    assert "alice は辛い物が好きだ" not in r.stdout
+    assert "誕生日が近い" not in r.stdout
+    # but the un-targeted self intention is there
+    assert "ゲーム会のあとで" in r.stdout
+
+
+def test_multi_owner_gets_own_entries(tmp_path):
+    repo = make_multi_repo(tmp_path)
+    r = run("inject.py", repo, "--with", "user:alice", "辛い")
+    assert r.returncode == 0
+    assert "alice は辛い物が好きだ" in r.stdout
+    assert "誕生日が近い" in r.stdout  # for: user:alice intention fires
+
+
+def test_multi_mention_trigger(tmp_path):
+    repo = make_multi_repo(tmp_path)
+    r = run("inject.py", repo, "--with", "user:bob", "alice", "辛い")
+    assert r.returncode == 0
+    # naming alice makes her fact eligible even when talking to bob...
+    assert "alice は辛い物が好きだ" in r.stdout
+    # ...but the intention directed at alice stays hers alone
+    assert "誕生日が近い" not in r.stdout
+
+
 def test_validate_detects_dangling_related(tmp_path):
     repo = make_repo(tmp_path)
     target = repo / "entries" / "counterpart-likes-spicy.md"

@@ -32,6 +32,7 @@ def load_entries(root):
             "file": f"entries/{path.name}",
             "type": fm.get("type", ""),
             "subject": fm.get("subject", ""),
+            "for": fm.get("for", ""),
             "updated": fm.get("updated", ""),
             "salience": int(fm.get("salience", 1) or 1),
             "status": fm.get("status", "active"),

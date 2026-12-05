@@ -41,7 +41,10 @@ LLM に長期記憶を持たせるための構造仕様。
   - `inject.py` — 注入テキストの生成（関連エントリの本文 + active な intention、
     frontmatter とラベルは付けない）
   - `decay.py` — 減衰と archive 移動（日付と salience だけから決定的に計算する）
+- `multi.md` — 複数想定プロファイル（複数の人がいる場での subject の取り方と
+  注入時の audience フィルタ）
 - `examples/mini/` — エントリ6件の実例リポジトリ
+- `examples/multi/` — 複数想定の実例（2人のユーザーがいるチャンネルの記憶）
 - `tests/` — スクリプトの end-to-end テスト（`python3 -m pytest tests/ -q`）
 
 統合（書き側）はモデルが `PROMPT.md` の書き側プロンプトでエントリを編集し、
