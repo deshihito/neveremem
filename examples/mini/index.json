@@ -1,0 +1,81 @@
+{
+  "entries": [
+    {
+      "id": "kyoto-inn-intention",
+      "file": "entries/kyoto-inn-intention.md",
+      "type": "intention",
+      "subject": "self",
+      "updated": "2026-12-05",
+      "salience": 4,
+      "status": "active",
+      "related": [
+        "kyoto-trip-episode"
+      ],
+      "summary": "京都旅行の宿の候補を、次に会ったときに3件出すつもりだ。清水寺から歩ける範囲で探す。値段と朝食の有無も一緒に比べられる形"
+    },
+    {
+      "id": "counterpart-likes-spicy",
+      "file": "entries/counterpart-likes-spicy.md",
+      "type": "fact",
+      "subject": "counterpart",
+      "updated": "2026-12-05",
+      "salience": 3,
+      "status": "active",
+      "related": [
+        "kyoto-trip-episode"
+      ],
+      "summary": "相手は辛い物が好きだ。激辛は避ける。店を選ぶときは辛さの段階が選べる店を優先する。辛い物は、相手にとって食事の楽しみの一"
+    },
+    {
+      "id": "kyoto-trip-episode",
+      "file": "entries/kyoto-trip-episode.md",
+      "type": "episode",
+      "subject": "counterpart",
+      "updated": "2026-12-05",
+      "salience": 3,
+      "status": "active",
+      "related": [
+        "counterpart-likes-spicy",
+        "kyoto-inn-intention"
+      ],
+      "summary": "来春の京都旅行の計画を一緒に立てた。清水寺の近くに泊まりたいという希望が出ている。宿はまだ決まっていない。"
+    },
+    {
+      "id": "counterpart-work-schedule",
+      "file": "entries/counterpart-work-schedule.md",
+      "type": "fact",
+      "subject": "counterpart",
+      "updated": "2026-12-04",
+      "salience": 2,
+      "status": "active",
+      "related": [],
+      "summary": "相手は平日の昼間は仕事で返信が遅い。連絡は週末に集中する。急ぎの相談は週末に回すほうが確実だ。平日に送る場合は、返事を急"
+    },
+    {
+      "id": "check-train-intention",
+      "file": "entries/check-train-intention.md",
+      "type": "intention",
+      "subject": "self",
+      "updated": "2026-12-03",
+      "salience": 2,
+      "status": "active",
+      "related": [
+        "kyoto-trip-episode"
+      ],
+      "summary": "京都までの新幹線の時間を調べておくつもりだ。宿の候補と一緒に出せるようにしておく。朝の出発だと現地で長く過ごせることも添"
+    },
+    {
+      "id": "old-ramen-episode",
+      "file": "entries/old-ramen-episode.md",
+      "type": "episode",
+      "subject": "counterpart",
+      "updated": "2026-09-01",
+      "salience": 1,
+      "status": "active",
+      "related": [
+        "counterpart-likes-spicy"
+      ],
+      "summary": "近所のラーメン屋の期間限定メニューを一緒に食べに行った。辛味噌を選んで、かなり気に入っていた。その店の通常メニューも次は"
+    }
+  ]
+}
