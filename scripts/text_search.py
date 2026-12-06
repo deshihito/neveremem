@@ -278,12 +278,25 @@ def bm25_scores(query_tokens, doc_tokens_map, k1=1.5, b=0.75):
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+")
 USER_TURN_RE = re.compile(r"^\s*user\s*:", re.IGNORECASE)
 ASSISTANT_TURN_RE = re.compile(r"^\s*assistant\s*:", re.IGNORECASE)
+NEW_ADVICE_REQUEST_RE = re.compile(
+    r"\b(?:can|could|would)\s+you\s+(?:recommend|suggest|give\s+me|help\s+me|share|find)\b",
+    re.IGNORECASE,
+)
+PAST_ASSISTANT_RECALL_RE = re.compile(
+    r"\b(?:remind\s+me|previous\s+(?:chat|conversation|discussion)|last\s+time|"
+    r"we\s+(?:talked|discussed)|you\s+(?:recommended|suggested|mentioned|told|provided|listed|gave|said))\b",
+    re.IGNORECASE,
+)
 
 
 def dialogue_role_target(query):
     """Infer whether a dialogue query targets 'user' (1st-person) or 'assistant' (2nd-person)."""
     if not query:
         return None
+    if PAST_ASSISTANT_RECALL_RE.search(query):
+        return "assistant"
+    if NEW_ADVICE_REQUEST_RE.search(query):
+        return "user"
     if SECOND_PERSON_RE.search(query):
         return "assistant"
     if FIRST_PERSON_RE.search(query):
@@ -378,7 +391,7 @@ def split_passages_with_spans(text, window=4, stride=2, max_chars=900):
 def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
                           min_lines_to_pack=8, window=4, stride=2,
                           max_entry_tokens=0, query_tokens=None, idf=None,
-                          preserve_long_turn=False):
+                          preserve_long_turn=False, compact_assistant=False):
     """Distill a long multi-line entry to its highest-scoring local passages.
 
     Concise entries (<= min_lines_to_pack non-empty lines and within
@@ -425,7 +438,12 @@ def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
             per_line_cap = max(80, max_entry_tokens - 60)
         else:
             per_line_cap = max(80, max_entry_tokens // 2)
-        line_cost = [min(estimate_tokens(ln), per_line_cap) for ln in lines]
+        asst_cap = min(per_line_cap, 160) if compact_assistant else per_line_cap
+        line_caps = [
+            asst_cap if ASSISTANT_TURN_RE.match(ln) else per_line_cap
+            for ln in lines
+        ]
+        line_cost = [min(estimate_tokens(ln), line_caps[li]) for li, ln in enumerate(lines)]
         for rank_pos, idx in enumerate(ranked_idxs):
             st, en, _ = spans[idx]
             span_toks = sum(line_cost[li] for li in range(st, en))
@@ -479,7 +497,7 @@ def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
         parts = []
         for st, en in merged:
             seg_lines = [
-                _trim_ultra_long_line(lines[li], per_line_cap, query_tokens, idf=idf)
+                _trim_ultra_long_line(lines[li], line_caps[li], query_tokens, idf=idf)
                 for li in range(st, en)
             ]
             parts.append("\n".join(seg_lines))
