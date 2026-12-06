@@ -184,6 +184,32 @@ def test_keywords_or_boost_bridges_vocab_gap_without_hurting_body_bm25(tmp_path)
     assert "baroque violin concertos" in res_body.stdout
 
 
+def test_generic_keywords_cannot_hijack_strong_body_bm25_in_tight_token_budget(tmp_path):
+    """Generic keywords on distractors must not evict a strong body BM25 hit under agent max_tokens."""
+    write_entry(
+        tmp_path, "target-telescope",
+        "Caroline bought a refractor telescope at the Zurich observatory auction.",
+        keywords=["caroline", "zurich"],
+    )
+    for i in range(4):
+        write_entry(
+            tmp_path, f"distractor-{i}",
+            f"Caroline chatted with friends about weekend weather and coffee shop pastries number {i}.",
+            keywords=["caroline", "weekend", "friends", "coffee", "plans", "chat", "auction"],
+        )
+    assert run_script("build_index.py", tmp_path).returncode == 0
+
+    # Tight budget (~1 entry) in agent profile: strong body match ("refractor telescope observatory auction")
+    # must beat distractors that only share generic/noisy keywords.
+    res = run_script(
+        "inject.py", tmp_path, "--profile", "agent",
+        "--max-tokens", "25", "--max-related", "1",
+        "--query", "What did Caroline buy at the Zurich observatory auction?",
+    )
+    assert res.returncode == 0
+    assert "refractor telescope" in res.stdout
+
+
 def test_browse_ls_search_get_cli_and_api(tmp_path):
     sys.path.insert(0, str(ROOT))
     import neveremem
