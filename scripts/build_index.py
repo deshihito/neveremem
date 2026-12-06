@@ -10,6 +10,7 @@ spilled into per-subject sub-indexes under index/ (SPEC.md: upper index
 stays resident-sized).
 Standard library only.
 """
+import argparse
 import hashlib
 import json
 import re
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from frontmatter import parse_entry
 
 TOP_LIMIT = 60
+DEFAULT_MAX_CHARS = 4000
 
 
 def _parse_int(val, default):
@@ -94,10 +96,16 @@ def _clean_subindexes(index_dir):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("usage: build_index.py <memory-repo>", file=sys.stderr)
-        return 2
-    root = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(
+        description="Generate index.json and INDEX.md (SPEC.md).")
+    parser.add_argument("repo", help="Path to memory repository")
+    parser.add_argument("--top-limit", type=int, default=TOP_LIMIT,
+                        help="Max entries directly in INDEX.md (default: 60)")
+    parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
+                        help="Char budget for top INDEX.md lines (default: 4000)")
+    args = parser.parse_args()
+
+    root = Path(args.repo)
     entries = load_entries(root)
     index_dir = root / "index"
 
@@ -107,16 +115,26 @@ def main():
 
     _clean_subindexes(index_dir)
 
-    if len(entries) <= TOP_LIMIT:
+    top_entries, overflow = [], []
+    used_chars = 0
+    for e in entries:
+        line = entry_line(e)
+        within_count = len(top_entries) < args.top_limit
+        within_budget = (not top_entries) or (used_chars + len(line) + 1 <= args.max_chars)
+        if within_count and within_budget and not overflow:
+            top_entries.append(e)
+            used_chars += len(line) + 1
+        else:
+            overflow.append(e)
+
+    if not overflow:
         lines = ["# INDEX", ""]
-        lines += [entry_line(e) for e in entries]
+        lines += [entry_line(e) for e in top_entries]
         lines.append("")
         (root / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
         print(f"indexed {len(entries)} entries, flat")
         return 0
 
-    top_entries = entries[:TOP_LIMIT]
-    overflow = entries[TOP_LIMIT:]
     groups = {}
     for e in overflow:
         groups.setdefault(e["subject"], []).append(e)

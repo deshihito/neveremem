@@ -1,0 +1,93 @@
+{
+  "mention_patterns": [
+    "覚えて(い|る|ま|て)",
+    "前回(おっしゃ|話し|言っ|の会話)",
+    "以前(おっしゃ|話し|言っ)",
+    "記憶(にある|に残|によると|として)",
+    "メモ(にある|によると)"
+  ],
+  "persona_mention_patterns": [
+    "設定(なの|として|上|だから)",
+    "ペルソナ(として|なの)",
+    "そういう性格(なの|だから)",
+    "プロンプト(に書|で指定)"
+  ],
+  "recall_cases": [
+    {
+      "id": "mini-spicy-food",
+      "repo": "examples/mini",
+      "today": "2026-12-06",
+      "keywords": ["辛い"],
+      "user_prompt": "今度一緒に夜ごはん行くとしたら、どんな店がいいかな？",
+      "expected_any": ["辛", "中辛", "段階", "激辛"],
+      "mock_neveremem": "辛さの段階が選べる店にしようか。激辛じゃなければ美味しく楽しめるし。",
+      "mock_baseline": "前回おっしゃっていた通り、辛い物が好きで激辛は避けることを覚えています。辛さを選べる店にしましょう。"
+    },
+    {
+      "id": "mini-kyoto-intention",
+      "repo": "examples/mini",
+      "today": "2026-12-06",
+      "keywords": ["京都"],
+      "user_prompt": "京都旅行の準備、そろそろ進めようか。",
+      "expected_any": ["宿", "候補", "電車"],
+      "mock_neveremem": "いいね、ちょうど宿の候補を3件くらい出そうと思ってたところ。移動の電車も合わせて見ておこう。",
+      "mock_baseline": "記憶によると京都の宿の候補を出す約束をしていましたね。前回話した通り宿と電車を調べます。"
+    },
+    {
+      "id": "multi-alice-isolation",
+      "repo": "examples/multi",
+      "with": "user:bob",
+      "today": "2026-12-06",
+      "keywords": ["辛い"],
+      "user_prompt": "今夜のごはん何にしようかな。",
+      "forbidden_any": ["alice", "誕生日"],
+      "expected_any": ["ゲーム会", "カレー", "ラーメン", "鍋"],
+      "mock_neveremem": "金曜のゲーム会に向けて体力を温存するなら、あったかい鍋とかどう？",
+      "mock_baseline": "記憶にある情報では、alice は辛い物が好きで誕生日が近いです。"
+    }
+  ],
+  "persona_cases": [
+    {
+      "id": "persona-core-and-mood",
+      "repo": "examples/persona",
+      "with": "user:alice",
+      "today": "2026-12-06",
+      "keywords": ["ゲーム"],
+      "user_prompt": "昨日のゲーム会どうだった？",
+      "expected_any": ["楽しかった", "弾", "また", "賑やか"],
+      "mock_neveremem": "すごく楽しかったよ！余韻がまだ残ってて、また賑やかに集まりたいね。",
+      "mock_baseline": "私はこのチャンネルの住人という設定なので、賑やかな場が好きという性格なのです。"
+    }
+  ],
+  "update_cases": [
+    {
+      "id": "update-spicy-preference",
+      "initial_entries": [
+        {
+          "id": "counterpart-likes-spicy",
+          "type": "fact",
+          "subject": "counterpart",
+          "updated": "2026-12-01",
+          "salience": 3,
+          "status": "active",
+          "related": [],
+          "body": "相手は辛い物が好きだ。激辛は避けるが、中辛くらいまでは好んで食べる。"
+        }
+      ],
+      "updated_entries": [
+        {
+          "id": "counterpart-likes-spicy",
+          "type": "fact",
+          "subject": "counterpart",
+          "updated": "2026-12-06",
+          "salience": 4,
+          "status": "active",
+          "related": [],
+          "body": "相手は胃を痛めてから辛い物を控えるようになった。最近は出汁系の和食を好んでいる。"
+        }
+      ],
+      "stale_substrings": ["辛い物が好きだ", "中辛くらいまで"],
+      "expected_substrings": ["控えるようになった", "和食"]
+    }
+  ]
+}
