@@ -52,6 +52,7 @@ from text_search import (
     extract_entities,
     extract_temporal_signals,
     normalize,
+    split_passages,
     temporal_match_boost,
     tokenize,
 )
@@ -213,10 +214,13 @@ def _score_by_query_legacy(entries, bodies, query_norm, query_grams):
 
 def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
                          use_prf=False, use_temporal=True):
-    """Multilingual BM25 + keywords OR-boost + subject/entity/temporal boost + optional PRF."""
+    """Multilingual doc+passage BM25 + local co-occurrence + keywords OR-boost + PRF."""
     query_tokens = tokenize(raw_query)
+    q_set = set(query_tokens)
     doc_tokens = {}
     kw_tokens = {}
+    passage_tokens = {}
+    passage_owner = {}
     has_extra_kw = False
     for e in entries:
         eid = e["id"]
@@ -224,6 +228,10 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
         evd = str(e.get("event_date", "") or "")
         body_toks = tokenize(f"{bodies[eid]} {subj_extra} {evd}")
         doc_tokens[eid] = body_toks
+        for idx, ptxt in enumerate(split_passages(bodies[eid])):
+            pid = f"{eid}#{idx}"
+            passage_tokens[pid] = tokenize(ptxt)
+            passage_owner[pid] = eid
         raw_kws = [str(k) for k in (e.get("keywords") or []) if k]
         if raw_kws:
             body_set = set(body_toks)
@@ -235,7 +243,43 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
         else:
             kw_tokens[eid] = []
 
-    scores = bm25_scores(query_tokens, doc_tokens)
+    scores = bm25_scores(query_tokens, doc_tokens, k1=1.5, b=0.45)
+
+    # Local passage MaxSim BM25 prevents a specific fact in a longer entry
+    # from being diluted by surrounding lines.
+    if passage_tokens:
+        p_scores = bm25_scores(query_tokens, passage_tokens, k1=1.2, b=0.35)
+        best_p = {}
+        for pid, psc in p_scores.items():
+            eid = passage_owner[pid]
+            if psc > best_p.get(eid, 0.0):
+                best_p[eid] = psc
+        for eid, bsc in best_p.items():
+            scores[eid] = scores.get(eid, 0.0) + 0.60 * bsc
+
+    # Local-window IDF co-occurrence bonus when >=2 distinct query terms
+    # appear in the same passage window.
+    n_docs = max(1, len(entries))
+    df = {}
+    for toks in doc_tokens.values():
+        for t in set(toks):
+            df[t] = df.get(t, 0) + 1
+    if len(q_set) >= 2 and passage_tokens:
+        q_idf = {
+            qt: math.log((n_docs - df.get(qt, 0) + 0.5) / (df.get(qt, 0) + 0.5) + 1.0)
+            for qt in q_set
+        }
+        best_cooc = {}
+        for pid, ptoks in passage_tokens.items():
+            matched = q_set & set(ptoks)
+            if len(matched) >= 2:
+                val = sum(q_idf[t] for t in matched) * (len(matched) / len(q_set))
+                eid = passage_owner[pid]
+                if val > best_cooc.get(eid, 0.0):
+                    best_cooc[eid] = val
+        for eid, csc in best_cooc.items():
+            scores[eid] = scores.get(eid, 0.0) + 0.15 * csc
+
     if has_extra_kw:
         kw_scores = bm25_scores(query_tokens, kw_tokens, k1=1.2, b=0.25)
         for eid, kscore in kw_scores.items():
@@ -264,24 +308,18 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
             if t_boost > 0.0:
                 scores[eid] += t_boost
 
-    # Deterministic 2-stage PRF (RM3-style): expand query from top-3 stage-1 hits
+    # Calibrated deterministic 2-stage PRF from top-2 rare terms so it bridges
+    # vocabulary gaps without evicting strong direct BM25 matches.
     if use_prf and scores:
-        top_ids = sorted(scores, key=lambda k: -scores[k])[:3]
-        orig_set = set(query_tokens)
-        n_docs = max(1, len(entries))
-        df = {}
-        for toks in doc_tokens.values():
-            for t in set(toks):
-                df[t] = df.get(t, 0) + 1
-
+        top_ids = sorted(scores, key=lambda k: -scores[k])[:2]
         cand_weights = {}
         for rank_idx, tid in enumerate(top_ids):
             decay_w = 1.0 / (rank_idx + 1)
             for tok in set(doc_tokens[tid]):
-                if tok in orig_set:
+                if tok in q_set:
                     continue
                 d_freq = df.get(tok, 1)
-                if d_freq > max(2, n_docs * 0.5):
+                if d_freq > max(2, n_docs * 0.35):
                     continue
                 idf = math.log((n_docs - d_freq + 0.5) / (d_freq + 0.5) + 1.0)
                 cand_weights[tok] = cand_weights.get(tok, 0.0) + idf * decay_w
@@ -291,7 +329,7 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
                 cand_weights.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
         ]
         if expansion_tokens:
-            prf_scores = bm25_scores(expansion_tokens, doc_tokens)
+            prf_scores = bm25_scores(expansion_tokens, doc_tokens, k1=1.5, b=0.45)
             for eid, pscore in prf_scores.items():
                 scores[eid] = scores.get(eid, 0.0) + 0.60 * pscore
 

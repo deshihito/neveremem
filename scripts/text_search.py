@@ -275,6 +275,27 @@ def bm25_scores(query_tokens, doc_tokens_map, k1=1.5, b=0.75):
     return scores
 
 
+def split_passages(text, window=4, stride=2):
+    """Split multi-line text into overlapping local line windows.
+
+    Short entries (<= window non-empty lines) return a single passage so
+    concise neveremem entries incur no extra chunking overhead.
+    """
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return []
+    if len(lines) <= window:
+        return ["\n".join(lines)]
+    passages = []
+    for i in range(0, len(lines), stride):
+        chunk = "\n".join(lines[i:i + window])
+        if chunk:
+            passages.append(chunk)
+        if i + window >= len(lines):
+            break
+    return passages
+
+
 def estimate_tokens(text):
     """Deterministic approximate token count (no external tokenizer)."""
     if not text:

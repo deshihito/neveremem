@@ -257,3 +257,39 @@ def test_locomo_eval_ablation_matrix_and_package_api(tmp_path):
         cwd=str(ROOT), capture_output=True, text=True)
     assert cli.returncode == 0
     assert "a1" in cli.stdout
+
+
+def test_local_passage_maxsim_and_cooccurrence_beats_scattered_distractor(tmp_path):
+    """A vivid fact where query terms co-occur in one local passage must outrank a scattered distractor."""
+    repo = tmp_path / "mem-passage"
+    # Long multi-line entry with co-occurring terms ("melanie" + "camp" + "glacier") in one passage
+    focused_lines = [
+        "Morning weather was overcast and quiet around the neighborhood.",
+        "Groceries and errands took most of the afternoon on Saturday.",
+        "Melanie camped beside Glacier Lake with her family and saw wild moose.",
+        "Dinner was homemade pasta with roasted garlic and basil.",
+        "Sunday evening was spent reading novels and organizing bookshelves.",
+        "Monday morning started with a long commute on the downtown train.",
+    ]
+    # Scattered distractor: mentions "melanie" on line 1 and "camp" far away on line 8
+    scattered_lines = [
+        "Melanie mentioned she enjoyed the local bakery croissants.",
+        "The library extended its evening hours for autumn.",
+        "Traffic near the bridge was heavier than usual.",
+        "Rain poured steadily throughout Wednesday afternoon.",
+        "New plants were potted along the sunny windowsill.",
+        "A documentary about ocean currents played on television.",
+        "Neighbors organized a book swap at the community hall.",
+        "A summer music camp opened registration near the theater.",
+    ]
+    _write_entry(repo, "focused", body="\n".join(focused_lines))
+    _write_entry(repo, "scattered", body="\n".join(scattered_lines))
+    assert run_script("build_index.py", repo).returncode == 0
+
+    r = run_script(
+        "inject.py", repo, "--profile", "agent",
+        "--max-related", "1", "--query", "Where has Melanie camped?",
+    )
+    assert r.returncode == 0
+    assert "Glacier Lake" in r.stdout
+    assert "summer music camp" not in r.stdout
