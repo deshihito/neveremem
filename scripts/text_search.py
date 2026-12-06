@@ -275,42 +275,102 @@ def bm25_scores(query_tokens, doc_tokens_map, k1=1.5, b=0.75):
     return scores
 
 
-def split_passages(text, window=4, stride=2):
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+")
+
+
+def _trim_ultra_long_line(line, max_tokens, query_tokens=None):
+    """Extract the highest-matching sentence window from an ultra-long single line."""
+    if max_tokens <= 0 or estimate_tokens(line) <= max_tokens:
+        return line
+    prefix = ""
+    rest = line
+    m = SPEAKER_LINE_RE.match(line)
+    if m:
+        prefix = f"{m.group(1)}: "
+        rest = m.group(2)
+    sents = [s.strip() for s in SENTENCE_SPLIT_RE.split(rest) if s.strip()]
+    if len(sents) <= 1:
+        # Hard char fallback preserving prefix
+        char_cap = max(80, max_tokens * 4 - len(prefix))
+        return prefix + rest[:char_cap].rstrip() + "..."
+    q_set = set(query_tokens) if query_tokens else set()
+    scored = []
+    for idx, s in enumerate(sents):
+        overlap = len(q_set & set(tokenize(s))) if q_set else 0
+        scored.append((overlap, -idx, idx))
+    scored.sort(reverse=True)
+    # Pick best sentence and expand symmetrically within max_tokens
+    best_i = scored[0][2]
+    chosen = {best_i}
+    used = estimate_tokens(prefix + sents[best_i])
+    for delta in range(1, len(sents)):
+        for cand in (best_i - delta, best_i + delta):
+            if 0 <= cand < len(sents) and cand not in chosen:
+                t = estimate_tokens(sents[cand])
+                if used + t <= max_tokens:
+                    chosen.add(cand)
+                    used += t
+    ordered = [sents[i] for i in sorted(chosen)]
+    return prefix + " ".join(ordered)
+
+
+def split_passages(text, window=4, stride=2, max_chars=900):
     """Split multi-line text into overlapping local line windows.
 
-    Short entries (<= window non-empty lines) return a single passage so
-    concise neveremem entries incur no extra chunking overhead.
+    Short entries (<= window non-empty lines and <= max_chars) return a single
+    passage so concise neveremem entries incur no extra chunking overhead.
     """
-    return [chunk for _, _, chunk in split_passages_with_spans(text, window=window, stride=stride)]
+    return [chunk for _, _, chunk in split_passages_with_spans(
+        text, window=window, stride=stride, max_chars=max_chars)]
 
 
-def split_passages_with_spans(text, window=4, stride=2):
-    """Return list of (start_line, end_line, chunk_text) for non-empty lines."""
+def split_passages_with_spans(text, window=4, stride=2, max_chars=900):
+    """Return list of (start_line, end_line, chunk_text) for non-empty lines.
+
+    Respects both line window size and max_chars so ultra-long dialogue turns
+    (e.g. 500-1500 token assistant responses) do not bloat a passage window.
+    """
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     if not lines:
         return []
-    if len(lines) <= window:
+    total_chars = sum(len(ln) for ln in lines)
+    if len(lines) <= window and (max_chars <= 0 or total_chars <= max_chars):
         return [(0, len(lines), "\n".join(lines))]
     passages = []
-    for i in range(0, len(lines), stride):
-        end = min(len(lines), i + window)
+    i = 0
+    n = len(lines)
+    while i < n:
+        end = i + 1
+        chars = len(lines[i])
+        while end < min(n, i + window):
+            nxt = len(lines[end]) + 1
+            if max_chars > 0 and chars + nxt > max_chars:
+                break
+            chars += nxt
+            end += 1
         chunk = "\n".join(lines[i:end])
         if chunk:
             passages.append((i, end, chunk))
-        if end >= len(lines):
+        if end >= n:
             break
+        step = min(stride, max(1, end - i))
+        i += step
     return passages
 
 
 def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
-                          min_lines_to_pack=8, window=4, stride=2):
+                          min_lines_to_pack=8, window=4, stride=2,
+                          max_entry_tokens=0, query_tokens=None):
     """Distill a long multi-line entry to its highest-scoring local passages.
 
-    Concise entries (<= min_lines_to_pack non-empty lines) are returned verbatim
-    so canonical neveremem entries (50-500 chars) are never altered.
+    Concise entries (<= min_lines_to_pack non-empty lines and within
+    max_entry_tokens) are returned verbatim so canonical neveremem entries
+    (50-500 chars) are never altered.
     """
     lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
-    if len(lines) <= min_lines_to_pack or not passage_scores_by_idx:
+    too_many_lines = len(lines) > min_lines_to_pack
+    too_many_tokens = max_entry_tokens > 0 and estimate_tokens(body) > max_entry_tokens
+    if (not too_many_lines and not too_many_tokens) or not passage_scores_by_idx:
         return body
     spans = split_passages_with_spans(body, window=window, stride=stride)
     if not spans:
@@ -323,8 +383,27 @@ def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
     if not ranked_idxs:
         return body
 
+    # Select spans in score order while staying within max_entry_tokens (always keep #1).
+    # Estimate ultra-long lines using their post-trim cap so a long answer turn is not
+    # dropped before sentence extraction can shrink it to fit.
+    chosen_idxs = []
+    if max_entry_tokens > 0:
+        per_line_cap = max(80, max_entry_tokens // 2) if len(spans) > 1 else max(80, max_entry_tokens)
+        acc_lines = set()
+        for idx in ranked_idxs:
+            st, en, _ = spans[idx]
+            cand_lines = acc_lines | set(range(st, en))
+            cand_toks = sum(min(estimate_tokens(lines[li]), per_line_cap) for li in cand_lines)
+            if chosen_idxs and cand_toks > max_entry_tokens:
+                continue
+            chosen_idxs.append(idx)
+            acc_lines = cand_lines
+    else:
+        chosen_idxs = ranked_idxs
+        per_line_cap = 0
+
     # Merge overlapping or adjacent line ranges in original order
-    intervals = sorted((spans[i][0], spans[i][1]) for i in ranked_idxs)
+    intervals = sorted((spans[i][0], spans[i][1]) for i in chosen_idxs)
     merged = [intervals[0]]
     for st, en in intervals[1:]:
         prev_st, prev_en = merged[-1]
@@ -333,7 +412,16 @@ def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
         else:
             merged.append((st, en))
 
-    parts = ["\n".join(lines[st:en]) for st, en in merged]
+    if max_entry_tokens > 0:
+        parts = []
+        for st, en in merged:
+            seg_lines = [
+                _trim_ultra_long_line(lines[li], per_line_cap, query_tokens)
+                for li in range(st, en)
+            ]
+            parts.append("\n".join(seg_lines))
+    else:
+        parts = ["\n".join(lines[st:en]) for st, en in merged]
     return "\n...\n".join(parts)
 
 

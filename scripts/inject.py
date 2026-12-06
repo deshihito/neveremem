@@ -935,19 +935,28 @@ def main():
 
         # Pillar 1: Rank-adaptive Pyramid Passage Packing for long entries under agent budget
         # Top-2 hits retain up to 4 passages (near-zero evidence loss), rank 3-5 retain 3,
-        # and rank 6+ retain 2 to maximize multi-hop breadth within the same token budget.
+        # and rank 6+ retain 2, bounded by per-entry token caps so ultra-long sessions
+        # never monopolize the token budget.
         if (cfg["passage_packing"] and cfg["max_tokens"] > 0
                 and bm25_details and bm25_details.get("passage_scores_by_entry")):
             p_by_entry = bm25_details["passage_scores_by_entry"]
+            q_eff = bm25_details.get("effective_q_set")
             rank_by_id = {e["id"]: idx for idx, e in enumerate(direct)}
+            budget = cfg["max_tokens"]
             for e in pool:
                 eid = e["id"]
                 if eid in p_by_entry:
                     rk = rank_by_id.get(eid, 99)
-                    max_p = 4 if rk < 2 else (3 if rk < 5 else 2)
+                    if rk < 2:
+                        max_p, tok_cap = 4, min(650, max(280, budget // 4))
+                    elif rk < 5:
+                        max_p, tok_cap = 3, min(480, max(200, budget // 6))
+                    else:
+                        max_p, tok_cap = 2, min(320, max(140, budget // 10))
                     render_bodies[eid] = pack_focused_passages(
                         bodies[eid], p_by_entry[eid],
-                        max_passages=max_p, min_lines_to_pack=8)
+                        max_passages=max_p, min_lines_to_pack=8,
+                        max_entry_tokens=tok_cap, query_tokens=q_eff)
 
         direct_ids = {e["id"] for e in direct}
         adj = _build_bidirectional_graph(live_by_id)

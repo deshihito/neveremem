@@ -365,3 +365,23 @@ def test_pyramid_passage_packing_expands_budget_coverage_and_preserves_roleplay(
     assert "Line 1:" in r_rp.stdout
     assert "Line 14:" in r_rp.stdout
 
+
+def test_token_bounded_packing_handles_ultra_long_dialogue_turns(tmp_path):
+    """Ultra-long single lines (e.g. LongMemEval assistant essays) are trimmed to matching sentences under budget."""
+    repo = tmp_path / "mem-longline"
+    padding = " ".join([f"Background explanation sentence number {i} about generic logistics." for i in range(1, 60)])
+    e1 = f"User: What degree did I finish?\nAssistant: {padding} You graduated with a degree in Business Administration in 2019. {padding}"
+    e2 = f"User: Where did I study?\nAssistant: {padding} You attended Pacific State University for your degree. {padding}"
+    _write_entry(repo, "sess-1", body=e1)
+    _write_entry(repo, "sess-2", body=e2)
+    assert run_script("build_index.py", repo).returncode == 0
+
+    r = run_script(
+        "inject.py", repo, "--profile", "agent",
+        "--max-tokens", "700", "--query", "What degree did I graduate with and where did I study?",
+    )
+    assert r.returncode == 0
+    assert "Business Administration" in r.stdout
+    assert "Pacific State University" in r.stdout
+
+
