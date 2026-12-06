@@ -1,0 +1,100 @@
+"""Thin Python API wrapper over neveremem's deterministic reference scripts.
+
+Allows host applications (e.g., Discord bots, agent runners) to invoke
+neveremem in-process without shelling out to subprocesses. Standard library only.
+"""
+import contextlib
+import io
+import sys
+from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import build_index as _build_index_mod
+import consolidate_gate as _consolidate_gate_mod
+import decay as _decay_mod
+import find_duplicates as _find_duplicates_mod
+import frontmatter as _frontmatter_mod
+import inject as _inject_mod
+import validate as _validate_mod
+
+parse_entry = _frontmatter_mod.parse_entry
+dump_entry = _frontmatter_mod.dump_entry
+
+
+def _invoke(mod, argv):
+    buf_out, buf_err = io.StringIO(), io.StringIO()
+    old_argv = sys.argv
+    try:
+        sys.argv = [mod.__name__, *map(str, argv)]
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            try:
+                rc = mod.main()
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        sys.argv = old_argv
+    return rc, buf_out.getvalue(), buf_err.getvalue()
+
+
+def build_index(repo, *, top_limit=60, max_chars=4000):
+    return _invoke(_build_index_mod, [
+        repo, "--top-limit", top_limit, "--max-chars", max_chars,
+    ])
+
+
+def validate(repo, *, check_locked=False):
+    args = [repo]
+    if check_locked:
+        args.append("--check-locked")
+    return _invoke(_validate_mod, args)
+
+
+def inject(repo, *, interlocutor=None, today=None, match="any",
+           query=None, fatrag=None, max_classification=None,
+           fatrag_max=3, keywords=()):
+    args = [repo, "--match", match, "--fatrag-max", fatrag_max]
+    if interlocutor:
+        args += ["--with", interlocutor]
+    if today:
+        args += ["--today", today]
+    if query:
+        args += ["--query", query]
+    if max_classification:
+        args += ["--max-classification", max_classification]
+    for fdir in (fatrag or []):
+        args += ["--fatrag", fdir]
+    args += list(keywords)
+    return _invoke(_inject_mod, args)
+
+
+def decay(repo, *, today=None, dry_run=False, defer_distill_days=0):
+    args = [repo]
+    if today:
+        args += ["--today", today]
+    if dry_run:
+        args.append("--dry-run")
+    if defer_distill_days:
+        args += ["--defer-distill-days", defer_distill_days]
+    return _invoke(_decay_mod, args)
+
+
+def find_duplicates(repo, *, threshold=0.35):
+    return _invoke(_find_duplicates_mod, [repo, "--threshold", threshold])
+
+
+def consolidate_gate(repo, *, check_locked=False, rollback=False,
+                     commit=None, dup_threshold=0.35,
+                     fail_on_duplicates=False):
+    args = [repo, "--dup-threshold", dup_threshold]
+    if check_locked:
+        args.append("--check-locked")
+    if rollback:
+        args.append("--rollback")
+    if commit:
+        args += ["--commit", commit]
+    if fail_on_duplicates:
+        args.append("--fail-on-duplicates")
+    return _invoke(_consolidate_gate_mod, args)

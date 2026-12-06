@@ -80,6 +80,10 @@ def main():
     parser.add_argument("--today", help="Reference date YYYY-MM-DD")
     parser.add_argument("--dry-run", action="store_true",
                         help="Preview changes without modifying files")
+    parser.add_argument(
+        "--defer-distill-days", type=int, default=0,
+        help="Grace days to keep decayed episodes as distill-candidates "
+             "before archiving (default: 0, archive immediately)")
     args = parser.parse_args()
 
     today = date.today()
@@ -137,8 +141,13 @@ def main():
                 new_salience = salience - steps
                 new_decayed = (decay_base + timedelta(days=steps * 30)).isoformat()
                 if new_salience <= 0:
-                    move = True
                     distill.append(path.name)
+                    overflow_days = decay_age - salience * 30
+                    if args.defer_distill_days > 0 and overflow_days < args.defer_distill_days:
+                        new_salience = salience
+                        new_decayed = None
+                    else:
+                        move = True
         elif etype == "fact":
             steps = decay_age // 90
             if steps > 0:

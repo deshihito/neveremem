@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neveremem"
+version = "0.2.0"
+description = "Long-term memory structure specification and deterministic stdlib-only reference tools for LLMs."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+neveremem = "neveremem.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["neveremem*"]
