@@ -46,9 +46,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from frontmatter import parse_entry
 from text_search import (
+    ASSISTANT_TURN_RE,
     JP_STOP_BIGRAMS,
+    USER_TURN_RE,
     bipartite_ppr_scores,
     bm25_scores,
+    dialogue_role_target,
     estimate_tokens,
     extract_entities,
     extract_temporal_signals,
@@ -367,6 +370,26 @@ def _score_by_query_bm25_detailed(entries, bodies, raw_query, query_norm,
         for eid, ssc in best_sp.items():
             if eid in scores:
                 scores[eid] = scores.get(eid, 0.0) + 0.45 * ssc
+
+    # Dialogue role alignment for User:/Assistant: transcripts (passage-level only,
+    # so concise User facts are not drowned out by 500-1500 token Assistant essays).
+    if use_speaker_align and passage_texts:
+        role_target = dialogue_role_target(raw_query)
+        if role_target == "user":
+            for pid, ptxt in passage_texts.items():
+                if USER_TURN_RE.match(ptxt):
+                    eid = passage_owner[pid]
+                    pidx = passage_idx_map[pid]
+                    by_idx = passage_scores_by_entry.setdefault(eid, {})
+                    by_idx[pidx] = by_idx.get(pidx, 0.0) * 1.9 + 0.35
+        elif role_target == "assistant":
+            for pid, ptxt in passage_texts.items():
+                if ASSISTANT_TURN_RE.match(ptxt):
+                    eid = passage_owner[pid]
+                    pidx = passage_idx_map[pid]
+                    by_idx = passage_scores_by_entry.get(eid)
+                    if by_idx and by_idx.get(pidx, 0.0) > 0.0:
+                        by_idx[pidx] *= 1.45
 
     for e in entries:
         eid = e["id"]
@@ -941,6 +964,16 @@ def main():
                 and bm25_details and bm25_details.get("passage_scores_by_entry")):
             p_by_entry = bm25_details["passage_scores_by_entry"]
             q_eff = bm25_details.get("effective_q_set")
+            df_map = bm25_details.get("df") or {}
+            n_docs_val = bm25_details.get("n_docs") or 1
+            q_idf_map = (
+                {
+                    qt: math.log((n_docs_val - df_map.get(qt, 0) + 0.5)
+                                 / (df_map.get(qt, 0) + 0.5) + 1.0)
+                    for qt in q_eff
+                }
+                if q_eff else None
+            )
             rank_by_id = {e["id"]: idx for idx, e in enumerate(direct)}
             budget = cfg["max_tokens"]
             for e in pool:
@@ -956,7 +989,8 @@ def main():
                     render_bodies[eid] = pack_focused_passages(
                         bodies[eid], p_by_entry[eid],
                         max_passages=max_p, min_lines_to_pack=8,
-                        max_entry_tokens=tok_cap, query_tokens=q_eff)
+                        max_entry_tokens=tok_cap, query_tokens=q_eff,
+                        idf=q_idf_map)
 
         direct_ids = {e["id"] for e in direct}
         adj = _build_bidirectional_graph(live_by_id)
