@@ -377,7 +377,8 @@ def split_passages_with_spans(text, window=4, stride=2, max_chars=900):
 
 def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
                           min_lines_to_pack=8, window=4, stride=2,
-                          max_entry_tokens=0, query_tokens=None, idf=None):
+                          max_entry_tokens=0, query_tokens=None, idf=None,
+                          preserve_long_turn=False):
     """Distill a long multi-line entry to its highest-scoring local passages.
 
     Concise entries (<= min_lines_to_pack non-empty lines and within
@@ -418,7 +419,12 @@ def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
     chosen_idxs = []
     acc_lines = set()
     if max_entry_tokens > 0:
-        per_line_cap = max(80, max_entry_tokens // 2) if len(spans) > 1 else max(80, max_entry_tokens)
+        if len(spans) <= 1:
+            per_line_cap = max(80, max_entry_tokens)
+        elif preserve_long_turn:
+            per_line_cap = max(80, max_entry_tokens - 60)
+        else:
+            per_line_cap = max(80, max_entry_tokens // 2)
         line_cost = [min(estimate_tokens(ln), per_line_cap) for ln in lines]
         for rank_pos, idx in enumerate(ranked_idxs):
             st, en, _ = spans[idx]
