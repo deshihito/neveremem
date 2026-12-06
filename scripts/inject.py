@@ -176,7 +176,11 @@ def _fuse_core(texts):
 def _term_hits(entry, body, terms):
     norm_body = normalize(body)
     subj_tokens = _subject_tokens(entry.get("subject", ""))
-    return sum(1 for t in terms if t in norm_body or t in subj_tokens)
+    kws = [normalize(str(k)) for k in (entry.get("keywords") or []) if k]
+    return sum(
+        1 for t in terms
+        if t in norm_body or t in subj_tokens or any(t in kw for kw in kws)
+    )
 
 
 def _has_content_gram(grams):
@@ -209,22 +213,38 @@ def _score_by_query_legacy(entries, bodies, query_norm, query_grams):
 
 def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
                          use_prf=False, use_temporal=True):
-    """Multilingual BM25 + subject/entity/temporal boost + optional 2-stage PRF."""
+    """Multilingual BM25 + keywords OR-boost + subject/entity/temporal boost + optional PRF."""
     query_tokens = tokenize(raw_query)
     doc_tokens = {}
+    kw_tokens = {}
     for e in entries:
         eid = e["id"]
         subj_extra = " ".join(_subject_tokens(e.get("subject", "")))
         evd = str(e.get("event_date", "") or "")
         doc_tokens[eid] = tokenize(f"{bodies[eid]} {subj_extra} {evd}")
+        raw_kws = [str(k) for k in (e.get("keywords") or []) if k]
+        if raw_kws:
+            kw_tokens[eid] = tokenize(" ".join(raw_kws))
 
     scores = bm25_scores(query_tokens, doc_tokens)
+    if kw_tokens:
+        kw_scores = bm25_scores(query_tokens, kw_tokens)
+        for eid, kscore in kw_scores.items():
+            scores[eid] = scores.get(eid, 0.0) + 0.85 * kscore
+
     query_entities = extract_entities(raw_query)
     temporal_signals = (extract_temporal_signals(raw_query)
                         if use_temporal else None)
 
     for e in entries:
         eid = e["id"]
+        raw_kws = [normalize(str(k)) for k in (e.get("keywords") or []) if k]
+        if raw_kws and query_norm:
+            exact_kw_hits = sum(
+                1 for kw in raw_kws if len(kw) >= 2 and kw in query_norm)
+            if exact_kw_hits:
+                scores[eid] = scores.get(eid, 0.0) + exact_kw_hits * 1.0
+
         subj_hit = any(
             tok and tok in query_norm
             for tok in _subject_tokens(e.get("subject", "")))
@@ -369,6 +389,7 @@ def _search_archive(root, interlocutor, terms, raw_query, query_norm,
             "salience": int(fm.get("salience", 1))
             if str(fm.get("salience", "1")).isdigit() else 1,
             "status": "active",
+            "keywords": fm.get("keywords", []) if isinstance(fm.get("keywords"), list) else [],
             "related": [],
         }
         if not eligible(entry, interlocutor, terms, query_norm):

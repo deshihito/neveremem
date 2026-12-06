@@ -45,6 +45,8 @@ related: [trip-kyoto-plan]
 | `salience` | ○ | 重要度 1〜5。減衰と索引の掲載順に使う |
 | `status` | ○ | `active` / `done` / `dropped`（主に intention 用） |
 | `related` | ○ | 関連エントリの id 列 |
+| `parent` | 任意 | 下位索引の階層パス（`<domain>` または `<domain>/<sub>`、英小文字・数字・ハイフン）。注入時は剥がす |
+| `keywords` | 任意 | 検索補助キーワード列（上位概念や言い換え語など、本文 BM25 への OR 加点専用）。注入時は剥がす |
 | `for` | 任意 | この記憶が向けられた相手（複数想定プロファイル `multi.md` で使う） |
 | `depth` | 任意 | 深さ: `surface`（既定）/ `settled` / `core`（下記「深さ」） |
 | `pin` | 任意 | `true` の間は関連を問わず常時注入する |
@@ -100,7 +102,8 @@ core は「〜について知っている」ではなく環境として効かせ
 - `INDEX.md` / `index.json` は全エントリの frontmatter から機械生成する。
 - 上位索引は常駐前提とし、目安 2,000 トークン以内に収める。
   溢れる場合は `salience` の高い順に載せ、残りは subject 別の
-  下位索引へ逃がす。
+  下位索引へ逃がす。`parent` を持つエントリは `index/<domain>.md`
+  および `index/<domain>/<sub>.md` の最大 2 段の階層索引へも整理する。
 - 索引の各行は「タイトル相当の1行 + 型 + subject」だけ。本文は載せない。
 
 ## 注入（読み側）

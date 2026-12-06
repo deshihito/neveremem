@@ -6,6 +6,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import browse
 import build_index
 import consolidate_gate
 import decay
@@ -22,6 +23,9 @@ COMMANDS = {
     "duplicates": find_duplicates.main,
     "gate": consolidate_gate.main,
     "prepare": prepare_consolidate.main,
+    "ls": lambda: browse.main(["ls", *sys.argv[1:]]),
+    "search": lambda: browse.main(["search", *sys.argv[1:]]),
+    "get": lambda: browse.main(["get", *sys.argv[1:]]),
 }
 
 

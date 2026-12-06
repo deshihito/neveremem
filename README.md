@@ -36,9 +36,10 @@ LLM に長期記憶を持たせるための構造仕様。
 - `SPEC.md` — 構造仕様（保存形式、エントリ型、索引、注入、統合、減衰）
 - `PROMPT.md` — モデルに渡す文面のすべて（読み側の注入形式と書き側の手順）
 - `scripts/` — 機械仕事の参照実装（Python、標準ライブラリのみ）
-  - `build_index.py` — frontmatter から `index.json` と `INDEX.md` を機械生成する（件数・文字数上限での下位索引分割対応）
-  - `validate.py` — 形式の決定的検証（必須フィールド、型、related の実在、重複 id、`--check-locked` で核の改変検知）
-  - `inject.py` — 注入テキストの生成（多言語 BM25 / `--profile roleplay|agent` / `--query` 発話全文 / 決定的 2 段 PRF / `event_date` 時間ブースト / `archive/` フォールバック / `--fatrag` 静的知識統合、frontmatter とラベルは付けない）
+  - `build_index.py` — frontmatter から `index.json` と `INDEX.md` を機械生成する（件数・文字数上限での下位索引分割および任意 `parent` による最大 2 段の階層索引に対応）
+  - `validate.py` — 形式の決定的検証（必須フィールド、型、related の実在、重複 id、`parent` / `keywords` 形式、`--check-locked` で核の改変検知）
+  - `inject.py` — 注入テキストの生成（多言語 BM25＋任意 `keywords` の OR 加点 / `--profile roleplay|agent` / `--query` 発話全文 / 決定的 2 段 PRF / `event_date` 時間ブースト / `archive/` フォールバック / `--fatrag` 静的知識統合、frontmatter とラベルは付けない）
+  - `browse.py` — エージェント用途向けの段階的オンデマンド参照 CLI（`ls` 階層索引閲覧 / `search` BM25+`keywords` メタデータ検索 / `get` frontmatter 全剥がし本文取得）
   - `decay.py` — 減衰と archive 移動（べき等な日付計算、`--defer-distill-days` による蒸留猶予対応）
   - `find_duplicates.py` — 同一型・同一 subject の重複／矛盾候補ペアを機械列挙する（多言語トークン Jaccard）
   - `prepare_consolidate.py` — 統合前に会話と関連する既存エントリ候補を全件から決定的に抽出する（`INDEX.md` 溢れ対策）
