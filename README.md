@@ -38,12 +38,13 @@ LLM に長期記憶を持たせるための構造仕様。
 - `scripts/` — 機械仕事の参照実装（Python、標準ライブラリのみ）
   - `build_index.py` — frontmatter から `index.json` と `INDEX.md` を機械生成する（件数・文字数上限での下位索引分割対応）
   - `validate.py` — 形式の決定的検証（必須フィールド、型、related の実在、重複 id、`--check-locked` で核の改変検知）
-  - `inject.py` — 注入テキストの生成（キーワード / `--query` 発話全文 / `--fatrag` 静的知識統合、frontmatter とラベルは付けない）
+  - `inject.py` — 注入テキストの生成（多言語 BM25 / `--profile roleplay|agent` / `--query` 発話全文 / 決定的 2 段 PRF / `event_date` 時間ブースト / `archive/` フォールバック / `--fatrag` 静的知識統合、frontmatter とラベルは付けない）
   - `decay.py` — 減衰と archive 移動（べき等な日付計算、`--defer-distill-days` による蒸留猶予対応）
-  - `find_duplicates.py` — 同一型・同一 subject の重複／矛盾候補ペアを機械列挙する
-  - `consolidate_gate.py` — 統合直後の検証・索引再生成・重複検知・失敗時ロールバックを一括実行するゲート
+  - `find_duplicates.py` — 同一型・同一 subject の重複／矛盾候補ペアを機械列挙する（多言語トークン Jaccard）
+  - `prepare_consolidate.py` — 統合前に会話と関連する既存エントリ候補を全件から決定的に抽出する（`INDEX.md` 溢れ対策）
+  - `consolidate_gate.py` — 統合直後の検証・索引再生成・共起 `related` 自動補完（`--auto-link-related`）・重複検知・失敗時ロールバックを一括実行するゲート
 - `neveremem/` — ホストアプリから直接 `import neveremem` / `python3 -m neveremem` で呼べる薄い Python パッケージ
-- `eval/` — 仕様の検証ベンチマーク（`eval/run_eval.py`：想起・無言及・更新・自己設定言及率の自動評価、ベースライン比較対応）
+- `eval/` — 仕様の検証ベンチマーク（`eval/run_eval.py`：想起・無言及・更新・自己設定言及率、`eval/run_locomo.py`：LoCoMo 形式 token-F1 / BLEU-1・ablation 計測）
 - `multi.md` — 複数想定プロファイル（複数の人がいる場での subject の取り方と
   注入時の audience フィルタ）
 - `emotion.md` / `relations.md` / `self.md` — 任意プロファイル

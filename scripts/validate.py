@@ -40,6 +40,25 @@ def _validate_iso_date(label, field, value, failures):
         failures.append(f"{label}: {field} '{value}' is invalid")
 
 
+def _validate_event_date(label, value, failures):
+    s = str(value)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            date.fromisoformat(s)
+        except ValueError:
+            failures.append(f"{label}: event_date '{s}' is invalid")
+        return
+    if re.fullmatch(r"\d{4}-\d{2}", s):
+        month = int(s[5:7])
+        if not 1 <= month <= 12:
+            failures.append(f"{label}: event_date '{s}' is invalid")
+        return
+    if re.fullmatch(r"\d{4}", s):
+        return
+    failures.append(
+        f"{label}: event_date '{s}' must be YYYY, YYYY-MM, or YYYY-MM-DD")
+
+
 def _check_locked_git(root, failures):
     """Fail if any locked: true entry in git HEAD was modified or deleted."""
     root = root.resolve()
@@ -153,6 +172,9 @@ def main():
         upd = fm.get("updated")
         if upd:
             _validate_iso_date(label, "updated", upd, failures)
+        evd = fm.get("event_date")
+        if evd:
+            _validate_event_date(label, evd, failures)
         dec = fm.get("decayed")
         if dec:
             _validate_iso_date(label, "decayed", dec, failures)

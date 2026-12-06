@@ -1,0 +1,259 @@
+"""Tests for deterministic retrieval upgrades, consolidation assist, and LoCoMo eval."""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+EVAL = ROOT / "eval"
+
+
+def run_script(script, *args):
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / script), *map(str, args)],
+        capture_output=True, text=True)
+
+
+def _write_entry(repo, eid, *, etype="fact", subject="counterpart",
+                 updated="2026-12-01", salience=3, status="active",
+                 related=None, extra=None, body=None, subdir="entries"):
+    related = related or []
+    extra = extra or {}
+    body = body or ("This is a sufficiently long test entry body for validation. " * 2)
+    lines = [
+        "---",
+        f"id: {eid}",
+        f"type: {etype}",
+        f"subject: {subject}",
+        f"updated: {updated}",
+        f"salience: {salience}",
+        f"status: {status}",
+    ]
+    for k, v in extra.items():
+        lines.append(f"{k}: {v}")
+    lines.append("related: [" + ", ".join(related) + "]")
+    lines += ["---", "", body, ""]
+    target_dir = repo / subdir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / f"{eid}.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def test_event_date_validation_indexing_and_stripping(tmp_path):
+    repo = tmp_path / "mem-evd"
+    _write_entry(repo, "ev-full", etype="episode",
+                 extra={"event_date": "2023-05-07"},
+                 body="Caroline attended the LGBTQ support group on 7 May 2023 and felt welcomed.")
+    _write_entry(repo, "ev-ym", etype="episode",
+                 extra={"event_date": "2023-06"},
+                 body="Caroline began mentoring youth in June 2023 at the local center.")
+    _write_entry(repo, "ev-y", etype="fact",
+                 extra={"event_date": "2022"},
+                 body="Caroline moved to the city in 2022 after finishing college.")
+    assert run_script("validate.py", repo).returncode == 0
+    assert run_script("build_index.py", repo).returncode == 0
+
+    idx = json.loads((repo / "index.json").read_text(encoding="utf-8"))
+    by_id = {e["id"]: e for e in idx["entries"]}
+    assert by_id["ev-full"]["event_date"] == "2023-05-07"
+    assert by_id["ev-ym"]["event_date"] == "2023-06"
+    assert by_id["ev-y"]["event_date"] == "2022"
+
+    # Frontmatter event_date must never leak into injected text
+    inj = run_script("inject.py", repo, "--profile", "agent",
+                     "--query", "When did Caroline attend the support group?")
+    assert inj.returncode == 0
+    assert "event_date" not in inj.stdout
+    assert "7 May 2023" in inj.stdout
+
+    # Invalid event_date fails validation
+    _write_entry(repo, "ev-bad", etype="episode",
+                 extra={"event_date": "2023-13"},
+                 body="Invalid month should be caught by validate.py deterministically.")
+    bad = run_script("validate.py", repo)
+    assert bad.returncode == 1
+    assert "event_date '2023-13' is invalid" in bad.stdout
+
+
+def test_bm25_soft_depth_beats_legacy_hard_depth(tmp_path):
+    repo = tmp_path / "mem-soft"
+    _write_entry(repo, "target-settled", subject="user:melanie",
+                 extra={"depth": "settled"},
+                 body="Melanie crafts ceramic pottery bowls and painted mugs in her garage studio.")
+    for i in range(11):
+        _write_entry(repo, f"noise-{i}", subject="shared",
+                     extra={"depth": "surface"},
+                     body=f"The garage door in building {i} was painted white this weekend.")
+    assert run_script("build_index.py", repo).returncode == 0
+
+    q = "What does Melanie make in her garage studio?"
+    hard = run_script("inject.py", repo, "--scoring", "bm25",
+                      "--depth-mode", "hard", "--max-related", "10", "--query", q)
+    assert "ceramic pottery bowls" not in hard.stdout
+
+    soft = run_script("inject.py", repo, "--scoring", "bm25",
+                      "--depth-mode", "soft", "--max-related", "10", "--query", q)
+    assert soft.returncode == 0
+    assert "ceramic pottery bowls" in soft.stdout
+
+
+def test_bidirectional_related_reserved_slots_and_two_hop(tmp_path):
+    repo = tmp_path / "mem-graph"
+    # Reverse link: hop1 points TO seed (seed.related is empty)
+    _write_entry(repo, "seed", body="Alpha project uses Rust for high-throughput packet parsing.")
+    _write_entry(repo, "hop1", related=["seed"],
+                 body="Beta gateway connects directly to the core routing pipeline.")
+    _write_entry(repo, "hop2", related=["hop1"],
+                 body="Gamma monitor alerts the on-call engineer when gateway latency spikes.")
+    for i in range(10):
+        _write_entry(repo, f"filler-{i}",
+                     body=f"Alpha project note {i} about routine build maintenance.")
+    assert run_script("build_index.py", repo).returncode == 0
+
+    # Roleplay (1-hop, reserved slots): finds hop1 even though 10+ direct hits exist
+    r1 = run_script("inject.py", repo, "--profile", "roleplay",
+                    "--query", "Alpha project packet parsing")
+    assert r1.returncode == 0
+    assert "Beta gateway" in r1.stdout
+    assert "Gamma monitor" not in r1.stdout
+
+    # Agent (2-hop): also reaches hop2
+    r2 = run_script("inject.py", repo, "--profile", "agent",
+                    "--query", "Alpha project packet parsing")
+    assert r2.returncode == 0
+    assert "Beta gateway" in r2.stdout
+    assert "Gamma monitor" in r2.stdout
+
+
+def test_deterministic_prf_bridges_vocabulary_gap(tmp_path):
+    repo = tmp_path / "mem-prf"
+    _write_entry(repo, "bridge-1",
+                 body="Elena bought a vintage Leica rangefinder camera in Kyoto.")
+    _write_entry(repo, "bridge-2",
+                 body="The Leica rangefinder needs Ilford monochrome film rolls for street photography.")
+    _write_entry(repo, "other",
+                 body="Marcus prefers baking sourdough bread on Sunday mornings.")
+    assert run_script("build_index.py", repo).returncode == 0
+
+    no_prf = run_script("inject.py", repo, "--profile", "agent", "--no-prf",
+                        "--query", "What camera did Elena buy in Kyoto?")
+    assert "Ilford monochrome film" not in no_prf.stdout
+
+    with_prf = run_script("inject.py", repo, "--profile", "agent", "--prf",
+                          "--query", "What camera did Elena buy in Kyoto?")
+    assert "Ilford monochrome film" in with_prf.stdout
+    assert "sourdough bread" not in with_prf.stdout
+
+
+def test_temporal_chronological_ordering_and_archive_fallback(tmp_path):
+    repo = tmp_path / "mem-temp"
+    _write_entry(repo, "ev-late", etype="episode", subject="user:alice",
+                 updated="2024-03-01", extra={"event_date": "2024-02-20"},
+                 body="Alice completed the marathon in Osaka on 20 February 2024.")
+    _write_entry(repo, "ev-early", etype="episode", subject="user:alice",
+                 updated="2024-03-02", extra={"event_date": "2023-10-15"},
+                 body="Alice started marathon training in October 2023 with a local club.")
+    _write_entry(repo, "ev-arch", etype="episode", subject="user:alice",
+                 updated="2022-05-01", extra={"event_date": "2022-04-10"},
+                 body="Alice ran her first 5k charity race in Sapporo in April 2022.",
+                 subdir="archive")
+    assert run_script("build_index.py", repo).returncode == 0
+
+    # Chronological ordering in agent profile: early event appears before late event
+    r = run_script("inject.py", repo, "--profile", "agent",
+                   "--query", "When did Alice start and finish the marathon?")
+    assert r.returncode == 0
+    assert r.stdout.index("October 2023") < r.stdout.index("20 February 2024")
+
+    # Archive fallback OFF in roleplay, ON in agent
+    rp = run_script("inject.py", repo, "--profile", "roleplay",
+                    "--query", "When did Alice run the 5k charity race in Sapporo?")
+    assert "Sapporo" not in rp.stdout
+
+    ag = run_script("inject.py", repo, "--profile", "agent",
+                    "--query", "When did Alice run the 5k charity race in Sapporo?")
+    assert ag.returncode == 0
+    assert "Sapporo" in ag.stdout
+
+
+def test_prepare_consolidate_and_auto_link_related(tmp_path):
+    repo = tmp_path / "mem-assist"
+    _write_entry(repo, "locked-core", extra={"locked": "true", "depth": "core"},
+                 body="I am an assistant stationed in Tokyo helping with travel plans.")
+    _write_entry(repo, "kyoto-food", subject="user:ken",
+                 body="Ken loves eating matcha parfaits near Kiyomizu temple in Kyoto.")
+    _write_entry(repo, "kyoto-hotel", subject="user:ken",
+                 body="Ken prefers traditional ryokan inns near Kiyomizu temple in Kyoto.")
+    _write_entry(repo, "berlin-work", subject="user:ken",
+                 body="Ken attends software engineering conferences in Berlin every autumn.")
+    assert run_script("build_index.py", repo).returncode == 0
+
+    # prepare_consolidate surfaces relevant entries deterministically
+    prep = run_script("prepare_consolidate.py", repo,
+                      "--text", "Ken said he wants to revisit Kiyomizu temple for matcha.",
+                      "--json")
+    assert prep.returncode == 0, prep.stderr
+    cands = json.loads(prep.stdout)["candidates"]
+    cand_ids = [c["id"] for c in cands]
+    assert "kyoto-food" in cand_ids
+    assert "kyoto-hotel" in cand_ids
+
+    # consolidate_gate --auto-link-related links co-occurring unlocked entries only
+    locked_before = (repo / "entries" / "locked-core.md").read_text(encoding="utf-8")
+    gate = run_script("consolidate_gate.py", repo, "--auto-link-related")
+    assert gate.returncode == 0, gate.stdout + gate.stderr
+    assert "auto-linked=" in gate.stdout
+    assert (repo / "entries" / "locked-core.md").read_text(encoding="utf-8") == locked_before
+
+    food_text = (repo / "entries" / "kyoto-food.md").read_text(encoding="utf-8")
+    assert "kyoto-hotel" in food_text
+    assert run_script("validate.py", repo).returncode == 0
+
+
+def test_find_duplicates_english_precision(tmp_path):
+    repo = tmp_path / "mem-dup-en"
+    _write_entry(repo, "dup-1", subject="user:melanie",
+                 body="Melanie enjoys making ceramic pottery bowls in her garage studio.")
+    _write_entry(repo, "dup-2", subject="user:melanie",
+                 body="Melanie makes ceramic pottery bowls inside her garage studio.")
+    _write_entry(repo, "distinct", subject="user:melanie",
+                 body="Melanie plays acoustic guitar with her friends on Friday evenings.")
+    r = run_script("find_duplicates.py", repo)
+    assert r.returncode == 1
+    assert "dup-1\tdup-2" in r.stdout
+    assert "distinct" not in r.stdout
+
+
+def test_locomo_eval_ablation_matrix_and_package_api(tmp_path):
+    r = subprocess.run(
+        [sys.executable, str(EVAL / "run_locomo.py"),
+         "--driver", "mock", "--ablation-matrix",
+         "--min-4cat-f1", "100.0", "--json"],
+        capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    reports = data["reports"]
+    assert len(reports) == 5
+    # Legacy hard depth fails under English noise + settled eviction; agent_full reaches 100%
+    assert reports[0]["overall_4cat_f1"] < reports[-1]["overall_4cat_f1"]
+    assert reports[-1]["overall_4cat_f1"] == 100.0
+    assert reports[-1]["overall_5cat_f1"] == 100.0
+    assert reports[-1]["avg_injected_tokens"] < reports[0]["avg_injected_tokens"]
+    assert "conditions" in reports[-1]
+
+    # Package API & module CLI smoke check
+    sys.path.insert(0, str(ROOT))
+    import neveremem
+    repo = tmp_path / "mem-api"
+    _write_entry(repo, "a1", body="Caroline visited Stockholm in Sweden in November 2022.")
+    assert neveremem.build_index(repo)[0] == 0
+    rc, out, _ = neveremem.prepare_consolidate(
+        repo, text="Caroline talked about Stockholm.", as_json=True)
+    assert rc == 0
+    assert "a1" in out
+    cli = subprocess.run(
+        [sys.executable, "-m", "neveremem", "prepare", str(repo),
+         "--text", "Stockholm"],
+        cwd=str(ROOT), capture_output=True, text=True)
+    assert cli.returncode == 0
+    assert "a1" in cli.stdout
