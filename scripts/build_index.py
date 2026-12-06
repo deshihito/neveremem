@@ -4,12 +4,15 @@
 Usage: python3 scripts/build_index.py <memory-repo>
 
 Ordering is deterministic: salience descending, then updated descending,
-then id. Entries under archive/ are not indexed. If a subject has entries
-and the total exceeds 60, per-subject sub-indexes are written to index/
-and the top index links to them (SPEC.md: upper index stays resident-sized).
+then id. Entries under archive/ are not indexed. If total entries exceed
+TOP_LIMIT (60), the top entries stay in INDEX.md and remaining entries are
+spilled into per-subject sub-indexes under index/ (SPEC.md: upper index
+stays resident-sized).
 Standard library only.
 """
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -17,6 +20,25 @@ sys.path.insert(0, str(Path(__file__).parent))
 from frontmatter import parse_entry
 
 TOP_LIMIT = 60
+
+
+def _parse_int(val, default):
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_subject_stem(subject, used):
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", subject or "unknown").strip("._")
+    if not base or base in (".", ".."):
+        base = "subject"
+    candidate = base
+    if candidate in used and used[candidate] != subject:
+        digest = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:6]
+        candidate = f"{base}-{digest}"
+    used[candidate] = subject
+    return candidate
 
 
 def load_entries(root):
@@ -27,6 +49,13 @@ def load_entries(root):
     for path in sorted(entries_dir.glob("*.md")):
         fm, body = parse_entry(path.read_text(encoding="utf-8"))
         first_line = body.splitlines()[0] if body.splitlines() else ""
+        related = fm.get("related", [])
+        if not isinstance(related, list):
+            related = []
+        ttl_raw = fm.get("ttl_days")
+        ttl_val = _parse_int(ttl_raw, None) if ttl_raw not in (None, "") else None
+        if ttl_val is not None and ttl_val <= 0:
+            ttl_val = None
         entries.append({
             "id": fm.get("id", path.stem),
             "file": f"entries/{path.name}",
@@ -35,13 +64,12 @@ def load_entries(root):
             "for": fm.get("for", ""),
             "depth": fm.get("depth", "surface"),
             "pin": str(fm.get("pin", "")).lower() == "true",
-            "ttl_days": int(fm["ttl_days"]) if str(
-                fm.get("ttl_days", "")).isdigit() else None,
+            "ttl_days": ttl_val,
             "locked": str(fm.get("locked", "")).lower() == "true",
             "updated": fm.get("updated", ""),
-            "salience": int(fm.get("salience", 1) or 1),
+            "salience": _parse_int(fm.get("salience"), 1),
             "status": fm.get("status", "active"),
-            "related": fm.get("related", []),
+            "related": related,
             "summary": first_line[:60],
         })
     entries.sort(key=lambda e: (-e["salience"], _rev(e["updated"]), e["id"]))
@@ -59,16 +87,25 @@ def entry_line(e, prefix=""):
             f" — {e['type']} / {e['subject']} / salience {e['salience']}")
 
 
+def _clean_subindexes(index_dir):
+    if index_dir.is_dir():
+        for old in index_dir.glob("*.md"):
+            old.unlink()
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: build_index.py <memory-repo>", file=sys.stderr)
         return 2
     root = Path(sys.argv[1])
     entries = load_entries(root)
+    index_dir = root / "index"
 
     (root / "index.json").write_text(
         json.dumps({"entries": entries}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8")
+
+    _clean_subindexes(index_dir)
 
     if len(entries) <= TOP_LIMIT:
         lines = ["# INDEX", ""]
@@ -78,26 +115,32 @@ def main():
         print(f"indexed {len(entries)} entries, flat")
         return 0
 
+    top_entries = entries[:TOP_LIMIT]
+    overflow = entries[TOP_LIMIT:]
     groups = {}
-    for e in entries:
+    for e in overflow:
         groups.setdefault(e["subject"], []).append(e)
+
+    index_dir.mkdir(exist_ok=True)
+    used_stems = {}
     lines = ["# INDEX", ""]
+    lines += [entry_line(e) for e in top_entries]
+    lines += ["", "## Overflow by subject", ""]
     for subject in sorted(groups):
         members = groups[subject]
+        stem = _safe_subject_stem(subject, used_stems)
         lines.append(
-            f"- [{subject}](index/{subject}.md)"
+            f"- [{subject}](index/{stem}.md)"
             f" — {len(members)} entries")
-    lines.append("")
-    (root / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
-
-    (root / "index").mkdir(exist_ok=True)
-    for subject, members in sorted(groups.items()):
         glines = [f"# INDEX: {subject}", ""]
         glines += [entry_line(e, prefix="../") for e in members]
         glines.append("")
-        (root / "index" / f"{subject}.md").write_text(
+        (index_dir / f"{stem}.md").write_text(
             "\n".join(glines), encoding="utf-8")
-    print(f"indexed {len(entries)} entries, {len(groups)} subjects")
+    lines.append("")
+    (root / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
+    print(f"indexed {len(entries)} entries, top {len(top_entries)} + "
+          f"{len(groups)} overflow subjects")
     return 0
 
 

@@ -37,10 +37,11 @@ LLM に長期記憶を持たせるための構造仕様。
 - `PROMPT.md` — モデルに渡す文面のすべて（読み側の注入形式と書き側の手順）
 - `scripts/` — 機械仕事の参照実装（Python、標準ライブラリのみ）
   - `build_index.py` — frontmatter から `index.json` と `INDEX.md` を機械生成する
-  - `validate.py` — 形式の決定的検証（必須フィールド、型、related の実在、重複 id）
+  - `validate.py` — 形式の決定的検証（必須フィールド、型、related の実在、重複 id、`--check-locked` で核の改変検知）
   - `inject.py` — 注入テキストの生成（関連エントリの本文 + active な intention、
     frontmatter とラベルは付けない）
   - `decay.py` — 減衰と archive 移動（日付と salience だけから決定的に計算する）
+  - `find_duplicates.py` — 同一型・同一 subject の重複／矛盾候補ペアを機械列挙する
 - `multi.md` — 複数想定プロファイル（複数の人がいる場での subject の取り方と
   注入時の audience フィルタ）
 - `emotion.md` / `relations.md` / `self.md` — 任意プロファイル
