@@ -23,6 +23,82 @@ import sys
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+from frontmatter import dump_entry, parse_entry
+from text_search import extract_entities
+
+
+def _auto_link_related(root, max_links=4):
+    """Deterministically add co-occurring entity links to unlocked entries."""
+    entries_dir = root / "entries"
+    if not entries_dir.is_dir():
+        return 0
+
+    records = []
+    for path in sorted(entries_dir.glob("*.md")):
+        fm, body = parse_entry(path.read_text(encoding="utf-8"))
+        if fm.get("status", "active") != "active" or not body:
+            continue
+        eid = fm.get("id", path.stem)
+        locked = str(fm.get("locked", "")).lower() == "true"
+        ents = extract_entities(body)
+        rel = fm.get("related")
+        if not isinstance(rel, list):
+            rel = []
+        records.append({
+            "path": path,
+            "id": eid,
+            "fm": fm,
+            "body": body,
+            "locked": locked,
+            "entities": ents,
+            "related": list(rel),
+        })
+
+    if len(records) < 2:
+        return 0
+
+    df = {}
+    for rec in records:
+        for ent in rec["entities"]:
+            df[ent] = df.get(ent, 0) + 1
+    max_df = max(2, int(len(records) * 0.4))
+    rare_ents = {
+        rec["id"]: {e for e in rec["entities"] if df.get(e, 0) <= max_df}
+        for rec in records
+    }
+
+    by_id = {rec["id"]: rec for rec in records}
+    valid_ids = set(by_id)
+    updated_count = 0
+
+    for rec in records:
+        if rec["locked"]:
+            continue
+        eid = rec["id"]
+        my_ents = rare_ents[eid]
+        if not my_ents:
+            continue
+        existing = set(rec["related"])
+        scored = []
+        for other in records:
+            oid = other["id"]
+            if oid == eid or oid in existing or oid not in valid_ids:
+                continue
+            shared = my_ents & rare_ents[oid]
+            if shared:
+                scored.append((len(shared), oid))
+        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        slots = max(0, max_links - len(rec["related"]))
+        if not slots or not scored:
+            continue
+        added = [oid for _, oid in scored[:slots]]
+        rec["fm"]["related"] = rec["related"] + added
+        rec["path"].write_text(
+            dump_entry(rec["fm"], rec["body"]), encoding="utf-8")
+        updated_count += 1
+
+    return updated_count
 
 
 def _run_script(script, *args):
@@ -110,6 +186,10 @@ def main():
                         help="Duplicate candidate Jaccard threshold")
     parser.add_argument("--fail-on-duplicates", action="store_true",
                         help="Exit 1 if duplicate candidates are detected")
+    parser.add_argument("--auto-link-related", action="store_true",
+                        help="Deterministically add co-occurring entity links to related")
+    parser.add_argument("--max-auto-links", type=int, default=4,
+                        help="Max total related links per entry when auto-linking (default: 4)")
     args = parser.parse_args()
 
     root = Path(args.repo)
@@ -125,6 +205,10 @@ def main():
         if args.rollback:
             _rollback_entries(root)
         return 1
+
+    if args.auto_link_related:
+        linked = _auto_link_related(root, max_links=args.max_auto_links)
+        print(f"auto-linked={linked}")
 
     idx = _run_script("build_index.py", str(root))
     if idx.stdout:

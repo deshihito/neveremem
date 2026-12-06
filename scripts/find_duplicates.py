@@ -4,31 +4,20 @@
 Usage: python3 scripts/find_duplicates.py <memory-repo> [--threshold 0.35]
 
 Compares active entries sharing the same (type, subject) using deterministic
-character 2-gram Jaccard similarity (works for Japanese and English without
-external tokenizers). Decisions on merging or rewriting remain with the model.
+multilingual token Jaccard similarity (CJK 2-grams + English content stems,
+standard library only). Decisions on merging or rewriting remain with the model.
 
 Exit codes: 0 = no candidates above threshold, 1 = candidates found,
 2 = usage error.
 Standard library only.
 """
 import argparse
-import re
 import sys
-import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from frontmatter import parse_entry
-
-PUNCT_RE = re.compile(r"[\s。、．，,.!！?？「」『』（）()\[\]\-—・]+")
-
-
-def _ngrams(text, n=2):
-    norm = unicodedata.normalize("NFKC", text).casefold()
-    compact = PUNCT_RE.sub("", norm)
-    if len(compact) < n:
-        return {compact} if compact else set()
-    return {compact[i:i + n] for i in range(len(compact) - n + 1)}
+from text_search import tokenize
 
 
 def jaccard(a, b):
@@ -60,7 +49,7 @@ def main():
             "id": fm.get("id", path.stem),
             "type": fm.get("type", ""),
             "subject": fm.get("subject", ""),
-            "grams": _ngrams(body),
+            "tokens": set(tokenize(body)),
         })
 
     pairs = []
@@ -69,7 +58,7 @@ def main():
             a, b = items[i], items[j]
             if a["type"] != b["type"] or a["subject"] != b["subject"]:
                 continue
-            score = jaccard(a["grams"], b["grams"])
+            score = jaccard(a["tokens"], b["tokens"])
             if score >= args.threshold:
                 pairs.append((score, a["id"], b["id"], a["type"], a["subject"]))
 

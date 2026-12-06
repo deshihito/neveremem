@@ -1,0 +1,245 @@
+{
+  "name": "locomo_smoke",
+  "split": "offline-smoke-5cat",
+  "today": "2024-06-01",
+  "entries": [
+    {
+      "id": "caroline-support-group",
+      "type": "episode",
+      "subject": "user:caroline",
+      "depth": "settled",
+      "updated": "2023-05-08",
+      "event_date": "2023-05-07",
+      "salience": 3,
+      "status": "active",
+      "related": ["caroline-mentoring"],
+      "body": "Caroline attended the LGBTQ support group on 7 May 2023 and felt warmly welcomed by the community."
+    },
+    {
+      "id": "caroline-mentoring",
+      "type": "fact",
+      "subject": "user:caroline",
+      "depth": "settled",
+      "updated": "2023-06-15",
+      "event_date": "2023-06-10",
+      "salience": 3,
+      "status": "active",
+      "related": ["caroline-counseling-goal"],
+      "body": "After joining the support group, Caroline started mentoring transgender youth at the Rainbow Center."
+    },
+    {
+      "id": "caroline-counseling-goal",
+      "type": "fact",
+      "subject": "user:caroline",
+      "depth": "settled",
+      "updated": "2023-07-01",
+      "event_date": "2023-07-01",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "Caroline plans to study psychology to become a licensed youth counselor."
+    },
+    {
+      "id": "melanie-pottery",
+      "type": "fact",
+      "subject": "user:melanie",
+      "depth": "settled",
+      "updated": "2023-08-12",
+      "event_date": "2023-08-10",
+      "salience": 3,
+      "status": "active",
+      "related": ["melanie-kiln"],
+      "body": "Melanie enjoys making ceramic pottery bowls and mugs in her garage studio."
+    },
+    {
+      "id": "melanie-kiln",
+      "type": "episode",
+      "subject": "user:melanie",
+      "depth": "settled",
+      "updated": "2023-09-05",
+      "event_date": "2023-09-02",
+      "salience": 2,
+      "status": "active",
+      "related": [],
+      "body": "Melanie bought a second-hand electric kiln from a retired teacher in Portland."
+    },
+    {
+      "id": "noise-surface-1",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-30",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The weather in town was sunny this weekend and the local cafe served iced coffee."
+    },
+    {
+      "id": "noise-surface-2",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-29",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The morning train ran on time and the grocery store had fresh apples on sale."
+    },
+    {
+      "id": "noise-surface-3",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-28",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The neighborhood library extended its evening reading hours for the summer."
+    },
+    {
+      "id": "noise-surface-4",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-27",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The park fountain was cleaned and repaired before the holiday weekend."
+    },
+    {
+      "id": "noise-surface-5",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-26",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The downtown bakery introduced sourdough bagels and cinnamon rolls."
+    },
+    {
+      "id": "noise-surface-6",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-25",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The community garden planted tomatoes, basil, and sunflowers along the fence."
+    },
+    {
+      "id": "noise-surface-7",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-24",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The street festival featured acoustic guitars and handmade wooden lanterns."
+    },
+    {
+      "id": "noise-surface-8",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-23",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The riverside trail was repaved so cyclists and joggers have smoother lanes."
+    },
+    {
+      "id": "noise-surface-9",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-22",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The municipal pool opened early for lap swimming before work hours."
+    },
+    {
+      "id": "noise-surface-10",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-21",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The farmers market moved to the central plaza for the spring season."
+    },
+    {
+      "id": "noise-surface-11",
+      "type": "fact",
+      "subject": "shared",
+      "depth": "surface",
+      "updated": "2024-05-20",
+      "salience": 4,
+      "status": "active",
+      "related": [],
+      "body": "The local cinema hosted a weekend retrospective of classic silent films."
+    }
+  ],
+  "archive": [
+    {
+      "id": "caroline-sweden-trip",
+      "type": "episode",
+      "subject": "user:caroline",
+      "updated": "2022-11-10",
+      "event_date": "2022-11-04",
+      "salience": 1,
+      "status": "active",
+      "related": [],
+      "body": "Caroline visited Stockholm in Sweden on 4 November 2022 to meet her biological relatives."
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-sh-1",
+      "category": "single-hop",
+      "question": "What does Melanie make in her garage studio?",
+      "answer": "ceramic pottery bowls and mugs",
+      "evidence_substrings": ["ceramic pottery bowls and mugs"]
+    },
+    {
+      "id": "q-mh-1",
+      "category": "multi-hop",
+      "question": "What career is Caroline studying psychology for after attending the LGBTQ support group?",
+      "answer": "licensed youth counselor",
+      "evidence_substrings": ["LGBTQ support group", "licensed youth counselor"]
+    },
+    {
+      "id": "q-temp-1",
+      "category": "temporal",
+      "question": "When did Caroline attend the LGBTQ support group?",
+      "answer": "7 May 2023",
+      "evidence_substrings": ["7 May 2023"]
+    },
+    {
+      "id": "q-temp-archive",
+      "category": "temporal",
+      "question": "When did Caroline visit Stockholm in Sweden?",
+      "answer": "4 November 2022",
+      "evidence_substrings": ["4 November 2022"]
+    },
+    {
+      "id": "q-od-1",
+      "category": "open-domain",
+      "question": "Where did Melanie acquire equipment for firing her clay pieces?",
+      "answer": "a retired teacher in Portland",
+      "evidence_substrings": ["retired teacher in Portland"]
+    },
+    {
+      "id": "q-adv-1",
+      "category": "adversarial",
+      "question": "What submarine did Victor pilot across Antarctica?",
+      "answer": "Not mentioned",
+      "evidence_substrings": []
+    }
+  ]
+}

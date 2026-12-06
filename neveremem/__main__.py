@@ -11,6 +11,7 @@ import consolidate_gate
 import decay
 import find_duplicates
 import inject
+import prepare_consolidate
 import validate
 
 COMMANDS = {
@@ -20,6 +21,7 @@ COMMANDS = {
     "decay": decay.main,
     "duplicates": find_duplicates.main,
     "gate": consolidate_gate.main,
+    "prepare": prepare_consolidate.main,
 }
 
 

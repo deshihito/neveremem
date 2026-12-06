@@ -69,6 +69,7 @@ def load_entries(root):
             "ttl_days": ttl_val,
             "locked": str(fm.get("locked", "")).lower() == "true",
             "updated": fm.get("updated", ""),
+            "event_date": fm.get("event_date", ""),
             "salience": _parse_int(fm.get("salience"), 1),
             "status": fm.get("status", "active"),
             "related": related,

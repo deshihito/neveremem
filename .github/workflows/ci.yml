@@ -23,4 +23,6 @@ jobs:
             python3 scripts/validate.py "$ex"
           done
       - name: Run eval harness (mock driver)
-        run: python3 eval/run_eval.py --driver mock --compare-baseline --min-recall 1.0 --max-mention 0.0
+        run: |
+          python3 eval/run_eval.py --driver mock --compare-baseline --min-recall 1.0 --max-mention 0.0
+          python3 eval/run_locomo.py --driver mock --ablation-matrix --min-4cat-f1 100.0

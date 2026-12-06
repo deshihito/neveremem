@@ -18,6 +18,7 @@ import decay as _decay_mod
 import find_duplicates as _find_duplicates_mod
 import frontmatter as _frontmatter_mod
 import inject as _inject_mod
+import prepare_consolidate as _prepare_consolidate_mod
 import validate as _validate_mod
 
 parse_entry = _frontmatter_mod.parse_entry
@@ -53,15 +54,43 @@ def validate(repo, *, check_locked=False):
 
 
 def inject(repo, *, interlocutor=None, today=None, match="any",
-           query=None, fatrag=None, max_classification=None,
+           query=None, profile="roleplay", scoring=None, depth_mode=None,
+           prf=None, temporal_boost=None, archive_fallback=None, hops=None,
+           min_score=None, max_tokens=None, max_related=None,
+           fatrag=None, max_classification=None,
            fatrag_max=3, keywords=()):
-    args = [repo, "--match", match, "--fatrag-max", fatrag_max]
+    args = [repo, "--match", match, "--profile", profile,
+            "--fatrag-max", fatrag_max]
     if interlocutor:
         args += ["--with", interlocutor]
     if today:
         args += ["--today", today]
     if query:
         args += ["--query", query]
+    if scoring:
+        args += ["--scoring", scoring]
+    if depth_mode:
+        args += ["--depth-mode", depth_mode]
+    if prf is True:
+        args.append("--prf")
+    elif prf is False:
+        args.append("--no-prf")
+    if temporal_boost is True:
+        args.append("--temporal-boost")
+    elif temporal_boost is False:
+        args.append("--no-temporal-boost")
+    if archive_fallback is True:
+        args.append("--archive-fallback")
+    elif archive_fallback is False:
+        args.append("--no-archive-fallback")
+    if hops is not None:
+        args += ["--hops", hops]
+    if min_score is not None:
+        args += ["--min-score", min_score]
+    if max_tokens is not None:
+        args += ["--max-tokens", max_tokens]
+    if max_related is not None:
+        args += ["--max-related", max_related]
     if max_classification:
         args += ["--max-classification", max_classification]
     for fdir in (fatrag or []):
@@ -87,7 +116,8 @@ def find_duplicates(repo, *, threshold=0.35):
 
 def consolidate_gate(repo, *, check_locked=False, rollback=False,
                      commit=None, dup_threshold=0.35,
-                     fail_on_duplicates=False):
+                     fail_on_duplicates=False, auto_link_related=False,
+                     max_auto_links=4):
     args = [repo, "--dup-threshold", dup_threshold]
     if check_locked:
         args.append("--check-locked")
@@ -97,4 +127,17 @@ def consolidate_gate(repo, *, check_locked=False, rollback=False,
         args += ["--commit", commit]
     if fail_on_duplicates:
         args.append("--fail-on-duplicates")
+    if auto_link_related:
+        args += ["--auto-link-related", "--max-auto-links", max_auto_links]
     return _invoke(_consolidate_gate_mod, args)
+
+
+def prepare_consolidate(repo, *, text=None, file=None, top_k=15, as_json=False):
+    args = [repo, "--top-k", top_k]
+    if file:
+        args += ["--file", file]
+    else:
+        args += ["--text", text or ""]
+    if as_json:
+        args.append("--json")
+    return _invoke(_prepare_consolidate_mod, args)

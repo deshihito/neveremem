@@ -40,6 +40,7 @@ related: [trip-kyoto-plan]
 | `type` | ○ | `fact` / `episode` / `intention` のいずれか |
 | `subject` | ○ | 主語の識別子（`counterpart` / `self` / 対象名） |
 | `updated` | ○ | 最終更新日（ISO 日付） |
+| `event_date` | 任意 | 出来事の発生時期（`YYYY-MM-DD` / `YYYY-MM` / `YYYY`）。検索・時系列整列専用で注入時は剥がす |
 | `decayed` | 任意 | `decay.py` が減衰を適用した基準日（ISO 日付。機械管理） |
 | `salience` | ○ | 重要度 1〜5。減衰と索引の掲載順に使う |
 | `status` | ○ | `active` / `done` / `dropped`（主に intention 用） |
@@ -58,7 +59,7 @@ related: [trip-kyoto-plan]
   （= 書き側の手順がこの形で出力しない）:
   - 引用形（「相手は〜と言った」）→ 現在の知識として書き直す
   - 命令形（「〜すること」）→ intention の状態記述として書き直す
-  - 出所・日付の言及 → frontmatter の担当であり本文に書かない
+  - 出所・記録日の言及（「〜日の会話で聞いた」等）→ frontmatter（`updated`）の担当であり本文に書かない（出来事そのものの発生時期は事柄の属性として一人称宣言文に含めてよい）
 - 1エントリは 1つの事柄だけ。目安 50〜500 字。
 
 ### 型
