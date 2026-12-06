@@ -47,12 +47,17 @@ sys.path.insert(0, str(Path(__file__).parent))
 from frontmatter import parse_entry
 from text_search import (
     JP_STOP_BIGRAMS,
+    bipartite_ppr_scores,
     bm25_scores,
     estimate_tokens,
     extract_entities,
     extract_temporal_signals,
+    fuzzy_recover_tokens,
     normalize,
+    pack_focused_passages,
+    speaker_alignment_score,
     split_passages,
+    split_query_clauses,
     temporal_match_boost,
     tokenize,
 )
@@ -80,6 +85,11 @@ PROFILE_DEFAULTS = {
         "max_tokens": 0,
         "max_related": MAX_RELATED,
         "neighbor_reserve": 3,
+        "passage_packing": False,
+        "submodular": False,
+        "fuzzy_recovery": True,
+        "speaker_align": True,
+        "ppr": False,
     },
     "agent": {
         "scoring": "bm25",
@@ -93,6 +103,11 @@ PROFILE_DEFAULTS = {
         "max_tokens": 2500,
         "max_related": 20,
         "neighbor_reserve": 5,
+        "passage_packing": True,
+        "submodular": False,
+        "fuzzy_recovery": True,
+        "speaker_align": True,
+        "ppr": True,
     },
 }
 
@@ -214,13 +229,28 @@ def _score_by_query_legacy(entries, bodies, query_norm, query_grams):
 
 def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
                          use_prf=False, use_temporal=True):
-    """Multilingual doc+passage BM25 + local co-occurrence + keywords OR-boost + PRF."""
+    """Backwards-compatible wrapper returning (scores, temporal_signals)."""
+    scores, temporal_signals, _ = _score_by_query_bm25_detailed(
+        entries, bodies, raw_query, query_norm,
+        use_prf=use_prf, use_temporal=use_temporal,
+        use_fuzzy=True, use_speaker_align=True, use_ppr=use_prf,
+    )
+    return scores, temporal_signals
+
+
+def _score_by_query_bm25_detailed(entries, bodies, raw_query, query_norm,
+                                  use_prf=False, use_temporal=True,
+                                  use_fuzzy=True, use_speaker_align=True,
+                                  use_ppr=False):
+    """Multilingual doc+passage BM25 + fuzzy recovery + speaker alignment + PPR."""
     query_tokens = tokenize(raw_query)
     q_set = set(query_tokens)
     doc_tokens = {}
     kw_tokens = {}
     passage_tokens = {}
+    passage_texts = {}
     passage_owner = {}
+    passage_idx_map = {}
     has_extra_kw = False
     for e in entries:
         eid = e["id"]
@@ -231,7 +261,9 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
         for idx, ptxt in enumerate(split_passages(bodies[eid])):
             pid = f"{eid}#{idx}"
             passage_tokens[pid] = tokenize(ptxt)
+            passage_texts[pid] = ptxt
             passage_owner[pid] = eid
+            passage_idx_map[pid] = idx
         raw_kws = [str(k) for k in (e.get("keywords") or []) if k]
         if raw_kws:
             body_set = set(body_toks)
@@ -243,38 +275,66 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
         else:
             kw_tokens[eid] = []
 
-    scores = bm25_scores(query_tokens, doc_tokens, k1=1.5, b=0.45)
-
-    # Local passage MaxSim BM25 prevents a specific fact in a longer entry
-    # from being diluted by surrounding lines.
-    if passage_tokens:
-        p_scores = bm25_scores(query_tokens, passage_tokens, k1=1.2, b=0.35)
-        best_p = {}
-        for pid, psc in p_scores.items():
-            eid = passage_owner[pid]
-            if psc > best_p.get(eid, 0.0):
-                best_p[eid] = psc
-        for eid, bsc in best_p.items():
-            scores[eid] = scores.get(eid, 0.0) + 0.60 * bsc
-
-    # Local-window IDF co-occurrence bonus when >=2 distinct query terms
-    # appear in the same passage window.
     n_docs = max(1, len(entries))
     df = {}
     for toks in doc_tokens.values():
         for t in set(toks):
             df[t] = df.get(t, 0) + 1
-    if len(q_set) >= 2 and passage_tokens:
+
+    # Pillar 5: Zero-DF fuzzy char-trigram recovery for typos / rare inflections
+    fuzzy_tokens = []
+    if use_fuzzy and query_tokens and df:
+        recovered = fuzzy_recover_tokens(query_tokens, df.keys())
+        if recovered:
+            fuzzy_tokens = list(recovered.values())
+
+    effective_q_set = set(q_set) | set(fuzzy_tokens)
+
+    scores = bm25_scores(query_tokens, doc_tokens, k1=1.5, b=0.45)
+    if fuzzy_tokens:
+        f_scores = bm25_scores(fuzzy_tokens, doc_tokens, k1=1.5, b=0.45)
+        for eid, fsc in f_scores.items():
+            scores[eid] = scores.get(eid, 0.0) + 0.75 * fsc
+
+    # Local passage MaxSim BM25 prevents a specific fact in a longer entry
+    # from being diluted by surrounding lines.
+    passage_scores_by_entry = {}
+    best_passage_pid = {}
+    p_scores = {}
+    if passage_tokens:
+        p_scores = bm25_scores(query_tokens, passage_tokens, k1=1.2, b=0.35)
+        if fuzzy_tokens:
+            fp_scores = bm25_scores(fuzzy_tokens, passage_tokens, k1=1.2, b=0.35)
+            for pid, fsc in fp_scores.items():
+                p_scores[pid] = p_scores.get(pid, 0.0) + 0.75 * fsc
+        best_p = {}
+        for pid, psc in p_scores.items():
+            eid = passage_owner[pid]
+            pidx = passage_idx_map[pid]
+            by_idx = passage_scores_by_entry.setdefault(eid, {})
+            by_idx[pidx] = by_idx.get(pidx, 0.0) + psc
+            if psc > best_p.get(eid, 0.0):
+                best_p[eid] = psc
+                best_passage_pid[eid] = pid
+        for eid, bsc in best_p.items():
+            scores[eid] = scores.get(eid, 0.0) + 0.60 * bsc
+
+    # Local-window IDF co-occurrence bonus when >=2 distinct query terms
+    # appear in the same passage window.
+    if len(effective_q_set) >= 2 and passage_tokens:
         q_idf = {
             qt: math.log((n_docs - df.get(qt, 0) + 0.5) / (df.get(qt, 0) + 0.5) + 1.0)
-            for qt in q_set
+            for qt in effective_q_set
         }
         best_cooc = {}
         for pid, ptoks in passage_tokens.items():
-            matched = q_set & set(ptoks)
+            matched = effective_q_set & set(ptoks)
             if len(matched) >= 2:
-                val = sum(q_idf[t] for t in matched) * (len(matched) / len(q_set))
+                val = sum(q_idf[t] for t in matched) * (len(matched) / len(effective_q_set))
                 eid = passage_owner[pid]
+                pidx = passage_idx_map[pid]
+                by_idx = passage_scores_by_entry.setdefault(eid, {})
+                by_idx[pidx] = by_idx.get(pidx, 0.0) + 0.25 * val
                 if val > best_cooc.get(eid, 0.0):
                     best_cooc[eid] = val
         for eid, csc in best_cooc.items():
@@ -288,6 +348,25 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
     query_entities = extract_entities(raw_query)
     temporal_signals = (extract_temporal_signals(raw_query)
                         if use_temporal else None)
+
+    # Pillar 2: Speaker-attributed passage alignment (fixes IDF=0 protagonist collapse)
+    if use_speaker_align and query_entities and passage_texts:
+        content_toks = effective_q_set - query_entities
+        best_sp = {}
+        for pid, ptxt in passage_texts.items():
+            if ":" not in ptxt:
+                continue
+            sp_sc = speaker_alignment_score(ptxt, query_entities, content_toks)
+            if sp_sc > 0.0:
+                eid = passage_owner[pid]
+                pidx = passage_idx_map[pid]
+                by_idx = passage_scores_by_entry.setdefault(eid, {})
+                by_idx[pidx] = by_idx.get(pidx, 0.0) + 0.40 * sp_sc
+                if sp_sc > best_sp.get(eid, 0.0):
+                    best_sp[eid] = sp_sc
+        for eid, ssc in best_sp.items():
+            if eid in scores:
+                scores[eid] = scores.get(eid, 0.0) + 0.45 * ssc
 
     for e in entries:
         eid = e["id"]
@@ -308,15 +387,32 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
             if t_boost > 0.0:
                 scores[eid] += t_boost
 
-    # Calibrated deterministic 2-stage PRF from top-2 rare terms so it bridges
-    # vocabulary gaps without evicting strong direct BM25 matches.
+    # Pillar 3: Passage-scoped bipartite PPR diffusion (laser-focused on winning passages)
+    if use_ppr and p_scores:
+        ppr_map, passage_ppr = bipartite_ppr_scores(
+            p_scores, passage_tokens, passage_owner, df, n_docs, effective_q_set,
+            return_passage_scores=True)
+        for eid, ppr_sc in ppr_map.items():
+            scores[eid] = scores.get(eid, 0.0) + 1.15 * ppr_sc
+        for pid, pval in passage_ppr.items():
+            eid = passage_owner[pid]
+            pidx = passage_idx_map[pid]
+            by_idx = passage_scores_by_entry.setdefault(eid, {})
+            by_idx[pidx] = by_idx.get(pidx, 0.0) + 0.90 * pval
+
+    # Calibrated deterministic 2-stage PRF from top-2 rare terms (passage-focused
+    # when multi-passage entries exist, full doc on concise entries).
     if use_prf and scores:
         top_ids = sorted(scores, key=lambda k: -scores[k])[:2]
         cand_weights = {}
         for rank_idx, tid in enumerate(top_ids):
             decay_w = 1.0 / (rank_idx + 1)
-            for tok in set(doc_tokens[tid]):
-                if tok in q_set:
+            seed_pid = best_passage_pid.get(tid)
+            src_toks = passage_tokens.get(seed_pid) if seed_pid else doc_tokens[tid]
+            if not src_toks:
+                src_toks = doc_tokens[tid]
+            for tok in set(src_toks):
+                if tok in effective_q_set:
                     continue
                 d_freq = df.get(tok, 1)
                 if d_freq > max(2, n_docs * 0.35):
@@ -331,9 +427,132 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
         if expansion_tokens:
             prf_scores = bm25_scores(expansion_tokens, doc_tokens, k1=1.5, b=0.45)
             for eid, pscore in prf_scores.items():
-                scores[eid] = scores.get(eid, 0.0) + 0.60 * pscore
+                scores[eid] = scores.get(eid, 0.0) + 0.50 * pscore
 
-    return scores, temporal_signals
+    # Clause sub-scores for compound multi-hop queries
+    clause_scores = []
+    clauses = split_query_clauses(raw_query)
+    if clauses and passage_tokens:
+        for c_toks in clauses:
+            c_p = bm25_scores(c_toks, passage_tokens, k1=1.2, b=0.35)
+            c_best = {}
+            for pid, psc in c_p.items():
+                eid = passage_owner[pid]
+                if psc > c_best.get(eid, 0.0):
+                    c_best[eid] = psc
+            if c_best:
+                clause_scores.append(c_best)
+
+    best_passage_toks = {}
+    for eid in scores:
+        pid = best_passage_pid.get(eid)
+        if pid and pid in passage_tokens:
+            best_passage_toks[eid] = set(passage_tokens[pid])
+        else:
+            best_passage_toks[eid] = set(doc_tokens.get(eid, ()))
+
+    details = {
+        "passage_scores_by_entry": passage_scores_by_entry,
+        "best_passage_tokens": best_passage_toks,
+        "effective_q_set": effective_q_set,
+        "df": df,
+        "n_docs": n_docs,
+        "clause_scores": clause_scores,
+    }
+    return scores, temporal_signals, details
+
+
+def _submodular_rerank(scored_pairs, details, max_select):
+    """Greedy residual-query & novelty-maximizing reranking for multi-hop coverage.
+
+    Picks the top entry first, then discounts query terms and clauses already
+    strongly covered by selected passages while softly penalizing redundant
+    high-IDF lexical overlap so distinct evidence entries reach top-k.
+    """
+    if not scored_pairs or len(scored_pairs) <= 2 or not details:
+        return [e for _, e in scored_pairs]
+
+    q_set = details.get("effective_q_set") or set()
+    df = details.get("df") or {}
+    n_docs = max(1, details.get("n_docs", 1))
+    best_ptoks = details.get("best_passage_tokens") or {}
+    clause_scores = details.get("clause_scores") or []
+
+    if not q_set:
+        return [e for _, e in scored_pairs]
+
+    q_idf = {
+        t: math.log((n_docs - df.get(t, 0) + 0.5) / (df.get(t, 0) + 0.5) + 1.0)
+        for t in q_set
+    }
+    rare_cutoff = max(2, int(n_docs * 0.35))
+
+    # Only rerank top candidate pool to keep latency tiny and preserve tail order
+    pool_limit = min(len(scored_pairs), max(max_select * 2, 15))
+    candidates = list(scored_pairs[:pool_limit])
+    tail = [e for _, e in scored_pairs[pool_limit:]]
+
+    remaining_w = {t: 1.0 for t in q_set}
+    selected_rare = set()
+    clause_covered = [False] * len(clause_scores)
+    clause_top = []
+    for c_map in clause_scores:
+        top_c = sorted(c_map.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+        clause_top.append({eid: sc for eid, sc in top_c})
+
+    chosen = []
+    # Always keep #1 as the strongest direct anchor
+    first_sc, first_e = candidates.pop(0)
+    chosen.append(first_e)
+    f_toks = best_ptoks.get(first_e["id"], set())
+    for t in (q_set & f_toks):
+        remaining_w[t] *= 0.35
+    selected_rare.update(t for t in f_toks if df.get(t, n_docs) <= rare_cutoff)
+    for ci, ctop in enumerate(clause_top):
+        if first_e["id"] in ctop:
+            clause_covered[ci] = True
+
+    k_target = min(max_select, len(candidates) + 1)
+    while candidates and len(chosen) < k_target:
+        best_idx = 0
+        best_gain = -1e9
+        for idx, (base_sc, cand_e) in enumerate(candidates):
+            cid = cand_e["id"]
+            ptoks = best_ptoks.get(cid, set())
+
+            # Residual query term coverage bonus (high when covering uncovered terms)
+            uncovered_gain = sum(
+                q_idf[t] * remaining_w[t] for t in (q_set & ptoks)
+            )
+            # Uncovered clause bonus for compound multi-hop queries
+            c_bonus = 0.0
+            for ci, ctop in enumerate(clause_top):
+                if not clause_covered[ci] and cid in ctop:
+                    c_bonus = max(c_bonus, 0.30 * ctop[cid])
+
+            # Soft novelty penalty when winning passage repeats already-selected rare terms
+            cand_rare = {t for t in ptoks if df.get(t, n_docs) <= rare_cutoff}
+            if cand_rare and selected_rare:
+                overlap = len(cand_rare & selected_rare) / max(1, len(cand_rare))
+            else:
+                overlap = 0.0
+
+            gain = (base_sc + 0.22 * uncovered_gain + c_bonus) * (1.0 - 0.18 * overlap)
+            if gain > best_gain:
+                best_gain = gain
+                best_idx = idx
+
+        _, pick = candidates.pop(best_idx)
+        chosen.append(pick)
+        p_toks = best_ptoks.get(pick["id"], set())
+        for t in (q_set & p_toks):
+            remaining_w[t] *= 0.35
+        selected_rare.update(t for t in p_toks if df.get(t, n_docs) <= rare_cutoff)
+        for ci, ctop in enumerate(clause_top):
+            if pick["id"] in ctop:
+                clause_covered[ci] = True
+
+    return chosen + [e for _, e in candidates] + tail
 
 
 def _build_bidirectional_graph(live_by_id):
@@ -568,6 +787,18 @@ def main():
                         help="Token budget for related entries (0 = count cap)")
     parser.add_argument("--max-related", type=int, default=None,
                         help="Maximum number of related entries to inject")
+    parser.add_argument("--passage-packing", dest="passage_packing",
+                        action="store_true", default=None,
+                        help="Distill long entries to top passages under token budget")
+    parser.add_argument("--no-passage-packing", dest="passage_packing",
+                        action="store_false",
+                        help="Disable focused passage packing (inject full bodies)")
+    parser.add_argument("--submodular", dest="submodular",
+                        action="store_true", default=None,
+                        help="Enable residual-query submodular reranking")
+    parser.add_argument("--no-submodular", dest="submodular",
+                        action="store_false",
+                        help="Disable submodular reranking")
     parser.add_argument("--fatrag", action="append", default=[],
                         help="Path to a fatrag static knowledge receptacle")
     parser.add_argument("--max-classification",
@@ -582,7 +813,7 @@ def main():
     cfg = dict(PROFILE_DEFAULTS[args.profile])
     for key in ("scoring", "depth_mode", "prf", "temporal_boost",
                 "archive_fallback", "hops", "min_score", "max_tokens",
-                "max_related"):
+                "max_related", "passage_packing", "submodular"):
         val = getattr(args, key)
         if val is not None:
             cfg[key] = val
@@ -649,9 +880,11 @@ def main():
     excluded = core_ids | intention_ids | pinned_ids
     related = []
     temporal_signals = None
+    render_bodies = dict(bodies)
     if terms or query_norm:
         pool = [e for e in live if e["id"] not in excluded]
         score_map = {}
+        bm25_details = None
         if terms:
             for e in pool:
                 hits = _term_hits(e, bodies[e["id"]], terms)
@@ -663,9 +896,12 @@ def main():
             if cfg["scoring"] == "legacy":
                 qmap = _score_by_query_legacy(pool, bodies, query_norm, query_grams)
             else:
-                qmap, temporal_signals = _score_by_query_bm25(
+                qmap, temporal_signals, bm25_details = _score_by_query_bm25_detailed(
                     pool, bodies, raw_query, query_norm,
-                    use_prf=cfg["prf"], use_temporal=cfg["temporal_boost"])
+                    use_prf=cfg["prf"], use_temporal=cfg["temporal_boost"],
+                    use_fuzzy=cfg["fuzzy_recovery"],
+                    use_speaker_align=cfg["speaker_align"],
+                    use_ppr=cfg["ppr"])
             for eid, qscore in qmap.items():
                 score_map[eid] = score_map.get(eid, 0.0) + qscore
 
@@ -692,14 +928,34 @@ def main():
                 order_pos[pair[1]["id"]],
             ))
 
-        direct = [e for _, e in scored]
+        if cfg["submodular"] and cfg["depth_mode"] != "hard" and bm25_details:
+            direct = _submodular_rerank(scored, bm25_details, cfg["max_related"])
+        else:
+            direct = [e for _, e in scored]
+
+        # Pillar 1: Rank-adaptive Pyramid Passage Packing for long entries under agent budget
+        # Top-2 hits retain up to 4 passages (near-zero evidence loss), rank 3-5 retain 3,
+        # and rank 6+ retain 2 to maximize multi-hop breadth within the same token budget.
+        if (cfg["passage_packing"] and cfg["max_tokens"] > 0
+                and bm25_details and bm25_details.get("passage_scores_by_entry")):
+            p_by_entry = bm25_details["passage_scores_by_entry"]
+            rank_by_id = {e["id"]: idx for idx, e in enumerate(direct)}
+            for e in pool:
+                eid = e["id"]
+                if eid in p_by_entry:
+                    rk = rank_by_id.get(eid, 99)
+                    max_p = 4 if rk < 2 else (3 if rk < 5 else 2)
+                    render_bodies[eid] = pack_focused_passages(
+                        bodies[eid], p_by_entry[eid],
+                        max_passages=max_p, min_lines_to_pack=8)
+
         direct_ids = {e["id"] for e in direct}
         adj = _build_bidirectional_graph(live_by_id)
         neighbors = _expand_neighbors(
             direct[:cfg["max_related"]], adj, live_by_id,
             excluded, direct_ids, cfg["hops"], order_pos)
         related = _apply_budget_and_cap(
-            direct, neighbors, bodies,
+            direct, neighbors, render_bodies,
             cfg["max_related"], cfg["max_tokens"], cfg["neighbor_reserve"])
 
         # Archive fallback when live results are empty, weak, or miss most query tokens
@@ -717,6 +973,7 @@ def main():
                 limit=max(1, cfg["max_related"] - len(related)))
             if arch_entries:
                 bodies.update(arch_bodies)
+                render_bodies.update(arch_bodies)
                 related = (related + arch_entries)[:cfg["max_related"]]
 
         # Chronological ordering for temporal queries in agent profile
@@ -741,7 +998,8 @@ def main():
     if core:
         blocks.append(_fuse_core([bodies[e["id"]] for e in core]))
     blocks += fatrag_bodies
-    blocks += [bodies[e["id"]] for e in related + pinned + intentions]
+    blocks += [render_bodies[e["id"]] for e in related]
+    blocks += [bodies[e["id"]] for e in pinned + intentions]
     if blocks:
         print("\n\n".join(blocks))
     return 0 if blocks else 1

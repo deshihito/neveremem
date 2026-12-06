@@ -293,3 +293,75 @@ def test_local_passage_maxsim_and_cooccurrence_beats_scattered_distractor(tmp_pa
     assert r.returncode == 0
     assert "Glacier Lake" in r.stdout
     assert "summer music camp" not in r.stdout
+
+
+def test_zero_df_fuzzy_recovery_rescues_query_typos(tmp_path):
+    """Zero-DF typos like 'fesetival' or 'educaton' should match corpus terms deterministically."""
+    repo = tmp_path / "mem-fuzzy"
+    _write_entry(repo, "pride", body="Caroline and Melanie attended the pride festival together in 2022.")
+    _write_entry(repo, "distractor", body="Caroline and Melanie walked around the downtown bakery in 2022.")
+    assert run_script("build_index.py", repo).returncode == 0
+
+    r = run_script(
+        "inject.py", repo, "--profile", "agent",
+        "--max-related", "1", "--query", "When did they go to the fesetival?",
+    )
+    assert r.returncode == 0
+    assert "pride festival" in r.stdout
+    assert "bakery" not in r.stdout
+
+
+def test_speaker_attributed_alignment_resolves_protagonist(tmp_path):
+    """When both speaker names appear in every entry, first-person speaker alignment picks the right protagonist."""
+    repo = tmp_path / "mem-speaker"
+    _write_entry(repo, "caroline-self", body="\n".join([
+        "Melanie: Hey Caroline, how was your week?",
+        "Caroline: I started my pottery workshop and I love shaping ceramic bowls.",
+        "Melanie: That sounds wonderful!",
+    ]))
+    _write_entry(repo, "melanie-self", body="\n".join([
+        "Caroline: Hey Melanie, what have you been up to?",
+        "Melanie: I started my pottery workshop and I love shaping ceramic bowls.",
+        "Caroline: That sounds wonderful!",
+    ]))
+    assert run_script("build_index.py", repo).returncode == 0
+
+    r = run_script(
+        "inject.py", repo, "--profile", "agent",
+        "--max-related", "1", "--query", "What pottery workshop did Caroline start?",
+    )
+    assert r.returncode == 0
+    assert "Caroline: I started my pottery workshop" in r.stdout
+
+
+def test_pyramid_passage_packing_expands_budget_coverage_and_preserves_roleplay(tmp_path):
+    """Agent mode packs long entries so multiple distinct memories fit in tight budgets; roleplay stays full."""
+    repo = tmp_path / "mem-pack"
+    filler = [f"Line {i}: Routine daily logistics and weather notes around the neighborhood office." for i in range(1, 15)]
+    e1 = "\n".join(filler[:7] + ["Melanie camped at Glacier Lake with her tent."] + filler[7:])
+    e2 = "\n".join(filler[:7] + ["Melanie also camped in Redwood Forest during autumn."] + filler[7:])
+    e3 = "\n".join(filler[:7] + ["Melanie later camped near Sunset Beach by the ocean."] + filler[7:])
+    _write_entry(repo, "camp-1", body=e1)
+    _write_entry(repo, "camp-2", body=e2)
+    _write_entry(repo, "camp-3", body=e3)
+    assert run_script("build_index.py", repo).returncode == 0
+
+    # Tight budget (450 tokens) cannot fit 3 full 15-line entries, but Pyramid Packing fits all 3 evidence lines!
+    r_agent = run_script(
+        "inject.py", repo, "--profile", "agent",
+        "--max-tokens", "450", "--query", "Where has Melanie camped?",
+    )
+    assert r_agent.returncode == 0
+    assert "Glacier Lake" in r_agent.stdout
+    assert "Redwood Forest" in r_agent.stdout
+    assert "Sunset Beach" in r_agent.stdout
+
+    # Roleplay profile must inject full entries without truncation
+    r_rp = run_script(
+        "inject.py", repo, "--profile", "roleplay",
+        "--max-related", "1", "--query", "Where has Melanie camped?",
+    )
+    assert r_rp.returncode == 0
+    assert "Line 1:" in r_rp.stdout
+    assert "Line 14:" in r_rp.stdout
+
