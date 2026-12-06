@@ -38,23 +38,33 @@ def find_candidates(root, conversation_text, top_k=15):
         if fm.get("status", "active") != "active" or not body:
             continue
         eid = fm.get("id", path.stem)
+        kws = fm.get("keywords", [])
+        if isinstance(kws, str):
+            kws = [kws] if kws else []
         entries.append({
             "id": eid,
             "file": f"entries/{path.name}",
             "type": fm.get("type", ""),
             "subject": fm.get("subject", ""),
+            "parent": fm.get("parent", ""),
+            "keywords": kws,
             "updated": fm.get("updated", ""),
             "event_date": fm.get("event_date", ""),
             "salience": fm.get("salience", ""),
             "related": fm.get("related", []),
         })
         bodies[eid] = body
-        doc_tokens[eid] = tokenize(f"{body} {fm.get('subject', '')} {fm.get('event_date', '')}")
+        kw_text = " ".join(str(k) for k in kws)
+        doc_tokens[eid] = tokenize(
+            f"{body} {fm.get('subject', '')} {fm.get('parent', '')} "
+            f"{kw_text} {fm.get('event_date', '')}"
+        )
 
     if not entries:
         return []
 
     q_tokens = tokenize(conversation_text)
+    q_set = set(q_tokens)
     scores = bm25_scores(q_tokens, doc_tokens)
     q_entities = extract_entities(conversation_text)
 
@@ -74,6 +84,14 @@ def find_candidates(root, conversation_text, top_k=15):
     for sc, e in ranked[:top_k]:
         item = dict(e)
         item["score"] = round(sc, 4)
+        e_set = set(doc_tokens[e["id"]])
+        overlap = len(q_set & e_set) / max(1, len(e_set)) if e_set else 0.0
+        item["overlap"] = round(overlap, 4)
+        item["hint"] = (
+            "update_or_supersede_candidate"
+            if overlap >= 0.25 and e.get("type") in ("fact", "preference", "state", "relation", "intention")
+            else "related_link_candidate"
+        )
         item["summary"] = bodies[e["id"]].splitlines()[0][:100]
         results.append(item)
     return results

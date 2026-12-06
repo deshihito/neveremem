@@ -424,5 +424,121 @@ def test_dialogue_role_target_distinguishes_advice_requests_from_past_recall():
     assert dialogue_role_target("Where do I take yoga classes?") == "user"
 
 
+def test_japanese_dialogue_role_target_and_sentence_trimming():
+    """Japanese dialogue role targeting and no-space CJK sentence trimming work deterministically."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    from text_search import (
+        _trim_ultra_long_line,
+        dialogue_role_target,
+        estimate_tokens,
+        speaker_alignment_score,
+        tokenize,
+    )
+
+    assert dialogue_role_target("今夜観る映画をおすすめして") == "user"
+    assert dialogue_role_target("前回おすすめしてくれたレストランの名前は？") == "assistant"
+    assert dialogue_role_target("私の好きなラーメン屋はどこだっけ？") == "user"
+    assert dialogue_role_target("あなたが前に挙げた候補を教えて") == "assistant"
+
+    filler = "。".join(f"一般的な背景説明の文その{i}で日常の雑談が続きます" for i in range(1, 20)) + "。"
+    long_line = f"アシスタント：{filler}渋谷の麺屋武蔵が特におすすめです。{filler}"
+    trimmed = _trim_ultra_long_line(
+        long_line, max_tokens=120, query_tokens=tokenize("渋谷のラーメン屋のおすすめ")
+    )
+    assert trimmed.startswith("アシスタント：")
+    assert "麺屋武蔵" in trimmed
+    assert estimate_tokens(trimmed) <= 130
+    assert "。 " not in trimmed
+
+    sc = speaker_alignment_score(
+        "花子：私の趣味は写真撮影です。\n太郎：カメラの話題だね。",
+        {"花子"},
+        set(tokenize("写真撮影")),
+    )
+    assert sc >= 1.0
+
+
+def test_japanese_dialogue_packing_prioritizes_user_turns(tmp_path):
+    """Japanese User/Assistant transcripts prioritize concise ユーザー turns under tight budget."""
+    repo = tmp_path / "mem-ja-role"
+    essay = "。".join(
+        f"一般的なカメラ機材の解説パート{i}では標準的なレンズの選び方を説明しています"
+        for i in range(1, 35)
+    ) + "。"
+    body = "\n".join([
+        "ユーザー：カメラの機材について相談したいです。",
+        f"アシスタント：{essay}",
+        "ユーザー：私はソニーのα7IVと35mm単焦点レンズを愛用しています。",
+        f"アシスタント：{essay}",
+    ])
+    _write_entry(repo, "ja-camera", body=body)
+    assert run_script("build_index.py", repo).returncode == 0
+
+    r = run_script(
+        "inject.py", repo, "--profile", "agent",
+        "--max-tokens", "350", "--query", "私のカメラに合うアクセサリーをおすすめして",
+    )
+    assert r.returncode == 0
+    assert "α7IV" in r.stdout
+
+
+def test_prepare_consolidate_uses_keywords_parent_and_emits_update_hints(tmp_path):
+    """prepare_consolidate indexes keywords/parent and labels high-overlap entries as update candidates."""
+    repo = tmp_path / "mem-consolidate-hints"
+    _write_entry(
+        repo,
+        "pref-coffee",
+        etype="preference",
+        subject="user",
+        body="朝の飲み物は浅煎りのエチオピア産ハンドドリップコーヒーを好む。",
+        extra={"keywords": ["specialty-coffee", "ethiopia"], "parent": "food/drinks"},
+    )
+    _write_entry(
+        repo,
+        "ep-trip",
+        etype="episode",
+        subject="user",
+        body="京都の古い喫茶店で雨宿りをした。",
+        extra={"parent": "travel/kyoto"},
+    )
+    r = run_script(
+        "prepare_consolidate.py",
+        repo,
+        "--text",
+        "朝の飲み物は最近は浅煎りのエチオピア産ハンドドリップコーヒーから深煎りへ変わった。",
+        "--json",
+    )
+    assert r.returncode == 0
+    payload = json.loads(r.stdout)
+    cands = payload["candidates"]
+    assert cands and cands[0]["id"] == "pref-coffee"
+    assert cands[0]["parent"] == "food/drinks"
+    assert "specialty-coffee" in cands[0]["keywords"]
+    assert cands[0]["hint"] == "update_or_supersede_candidate"
+
+
+def test_find_duplicates_cross_subject_opt_in(tmp_path):
+    """find_duplicates keeps same-scope default while --cross-subject catches cross-scope duplicates."""
+    repo = tmp_path / "mem-cross-dup"
+    _write_entry(
+        repo, "fact-a", etype="fact", subject="alice",
+        body="Alice works as a backend systems engineer in Tokyo building distributed databases.",
+    )
+    _write_entry(
+        repo, "pref-b", etype="preference", subject="user",
+        body="Alice works as a backend systems engineer in Tokyo building distributed databases daily.",
+    )
+    r_default = run_script("find_duplicates.py", repo)
+    assert r_default.returncode == 0
+    assert "candidates=0" in r_default.stdout
+
+    r_cross = run_script("find_duplicates.py", repo, "--cross-subject")
+    assert r_cross.returncode == 1
+    assert "cross-scope:" in r_cross.stdout
+    assert "fact-a" in r_cross.stdout and "pref-b" in r_cross.stdout
+
+
+
 
 
