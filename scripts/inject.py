@@ -976,6 +976,7 @@ def main():
             )
             rank_by_id = {e["id"]: idx for idx, e in enumerate(direct)}
             budget = cfg["max_tokens"]
+            preserve_long = dialogue_role_target(raw_query) == "assistant"
             for e in pool:
                 eid = e["id"]
                 if eid in p_by_entry:
@@ -990,7 +991,7 @@ def main():
                         bodies[eid], p_by_entry[eid],
                         max_passages=max_p, min_lines_to_pack=8,
                         max_entry_tokens=tok_cap, query_tokens=q_eff,
-                        idf=q_idf_map)
+                        idf=q_idf_map, preserve_long_turn=preserve_long)
 
         direct_ids = {e["id"] for e in direct}
         adj = _build_bidirectional_graph(live_by_id)
