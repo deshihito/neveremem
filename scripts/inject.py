@@ -984,7 +984,12 @@ def main():
                 if eid in p_by_entry:
                     rk = rank_by_id.get(eid, 99)
                     if rk < 2:
-                        max_p, tok_cap = 4, min(650, max(280, budget // 4))
+                        tok_cap = (
+                            min(1400, max(500, budget // 2))
+                            if preserve_long
+                            else min(650, max(280, budget // 4))
+                        )
+                        max_p = 4
                     elif rk < 5:
                         max_p, tok_cap = 3, min(480, max(200, budget // 6))
                     else:

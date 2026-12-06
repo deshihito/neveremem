@@ -279,7 +279,8 @@ SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+")
 USER_TURN_RE = re.compile(r"^\s*user\s*:", re.IGNORECASE)
 ASSISTANT_TURN_RE = re.compile(r"^\s*assistant\s*:", re.IGNORECASE)
 NEW_ADVICE_REQUEST_RE = re.compile(
-    r"\b(?:can|could|would)\s+you\s+(?:recommend|suggest|give\s+me|help\s+me|share|find)\b",
+    r"\b(?:(?:can|could|would)\s+you\s+(?:recommend|suggest|give\s+me|help\s+me|share|find)|"
+    r"do\s+you\s+(?:have\s+any|think))\b",
     re.IGNORECASE,
 )
 PAST_ASSISTANT_RECALL_RE = re.compile(
@@ -413,16 +414,39 @@ def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
     # so normal entries stay compact under tight global budgets.
     avg_span_lines = sum(en - st for st, en, _ in spans) / len(spans)
     single_line_spans = avg_span_lines < 2.0
-    pool_limit = (
-        max(max_passages + 2, 6)
-        if (max_entry_tokens > 0 and single_line_spans)
-        else max(1, max_passages)
-    )
-    ranked_idxs = sorted(
-        (idx for idx in passage_scores_by_idx
-         if 0 <= idx < len(spans) and passage_scores_by_idx[idx] > 0.0),
-        key=lambda i: (-passage_scores_by_idx[i], i),
-    )[:pool_limit]
+    if max_entry_tokens > 0 and single_line_spans and compact_assistant:
+        # For user-targeted transcripts with 1-line spans, prioritize concise
+        # User turns ahead of bloated Assistant essays while keeping per-entry
+        # size compact so multi-session queries still fit many sessions in budget.
+        user_idxs = sorted(
+            (idx for idx in passage_scores_by_idx
+             if 0 <= idx < len(spans) and passage_scores_by_idx[idx] > 0.0
+             and USER_TURN_RE.match(lines[spans[idx][0]])),
+            key=lambda i: (-passage_scores_by_idx[i], i),
+        )
+        asst_idxs = sorted(
+            (idx for idx in passage_scores_by_idx
+             if 0 <= idx < len(spans) and passage_scores_by_idx[idx] > 0.0
+             and not USER_TURN_RE.match(lines[spans[idx][0]])),
+            key=lambda i: (-passage_scores_by_idx[i], i),
+        )
+        if user_idxs:
+            ranked_idxs = user_idxs[:max(1, max_passages)]
+            if len(user_idxs) <= 1 and asst_idxs:
+                ranked_idxs.append(asst_idxs[0])
+        else:
+            ranked_idxs = asst_idxs[:max(1, max_passages)]
+    else:
+        pool_limit = (
+            max(max_passages + 2, 6)
+            if (max_entry_tokens > 0 and single_line_spans)
+            else max(1, max_passages)
+        )
+        ranked_idxs = sorted(
+            (idx for idx in passage_scores_by_idx
+             if 0 <= idx < len(spans) and passage_scores_by_idx[idx] > 0.0),
+            key=lambda i: (-passage_scores_by_idx[i], i),
+        )[:pool_limit]
     if not ranked_idxs:
         return body
 
@@ -435,7 +459,7 @@ def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
         if len(spans) <= 1:
             per_line_cap = max(80, max_entry_tokens)
         elif preserve_long_turn:
-            per_line_cap = max(80, max_entry_tokens - 60)
+            per_line_cap = max(80, min(1000, max_entry_tokens - 60))
         else:
             per_line_cap = max(80, max_entry_tokens // 2)
         asst_cap = min(per_line_cap, 160) if compact_assistant else per_line_cap
