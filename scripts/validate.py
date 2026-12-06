@@ -28,6 +28,7 @@ REQUIRED = ["id", "type", "subject", "updated", "salience", "status",
 TYPES = {"fact", "episode", "intention"}
 STATUSES = {"active", "done", "dropped"}
 DEPTHS = {"surface", "settled", "core"}
+PARENT_RE = re.compile(r"^[a-z0-9-]+(?:/[a-z0-9-]+)?$")
 
 
 def _validate_iso_date(label, field, value, failures):
@@ -180,6 +181,16 @@ def main():
             _validate_iso_date(label, "decayed", dec, failures)
         if fm.get("depth") and fm["depth"] not in DEPTHS:
             failures.append(f"{label}: unknown depth '{fm['depth']}'")
+        parent = fm.get("parent")
+        if parent:
+            if not isinstance(parent, str) or not PARENT_RE.fullmatch(parent):
+                failures.append(
+                    f"{label}: parent '{parent}' must be <domain> or <domain>/<sub> "
+                    "(lowercase letters, digits, hyphens)")
+        kw_val = fm.get("keywords")
+        if kw_val is not None and not isinstance(kw_val, list):
+            failures.append(
+                f"{label}: keywords must be a list like [kw1, kw2]")
         if fm.get("ttl_days") is not None:
             try:
                 if int(fm["ttl_days"]) <= 0:

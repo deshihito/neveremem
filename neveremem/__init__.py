@@ -12,6 +12,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import browse as _browse_mod
 import build_index as _build_index_mod
 import consolidate_gate as _consolidate_gate_mod
 import decay as _decay_mod
@@ -141,3 +142,42 @@ def prepare_consolidate(repo, *, text=None, file=None, top_k=15, as_json=False):
     if as_json:
         args.append("--json")
     return _invoke(_prepare_consolidate_mod, args)
+
+
+def browse_ls(repo, *, parent=None, as_json=False):
+    args = ["ls", repo]
+    if parent:
+        args += ["--parent", parent]
+    if as_json:
+        args.append("--json")
+    return _invoke(_browse_mod, args)
+
+
+def browse_search(repo, query, *, parent=None, subject=None, entry_type=None,
+                  top_k=10, prf=False, include_archive=False, as_json=False):
+    args = ["search", repo, query, "--top-k", top_k]
+    if parent:
+        args += ["--parent", parent]
+    if subject:
+        args += ["--subject", subject]
+    if entry_type:
+        args += ["--type", entry_type]
+    if prf:
+        args.append("--prf")
+    if include_archive:
+        args.append("--include-archive")
+    if as_json:
+        args.append("--json")
+    return _invoke(_browse_mod, args)
+
+
+def browse_get(repo, ids, *, with_related=False, include_archive=False,
+               as_json=False):
+    args = ["get", repo, *ids]
+    if with_related:
+        args.append("--with-related")
+    if include_archive:
+        args.append("--include-archive")
+    if as_json:
+        args.append("--json")
+    return _invoke(_browse_mod, args)
