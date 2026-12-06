@@ -40,6 +40,7 @@ related: [trip-kyoto-plan]
 | `type` | ○ | `fact` / `episode` / `intention` のいずれか |
 | `subject` | ○ | 主語の識別子（`counterpart` / `self` / 対象名） |
 | `updated` | ○ | 最終更新日（ISO 日付） |
+| `decayed` | 任意 | `decay.py` が減衰を適用した基準日（ISO 日付。機械管理） |
 | `salience` | ○ | 重要度 1〜5。減衰と索引の掲載順に使う |
 | `status` | ○ | `active` / `done` / `dropped`（主に intention 用） |
 | `related` | ○ | 関連エントリの id 列 |

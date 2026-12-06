@@ -14,21 +14,26 @@ Standard library only.
 import re
 
 FIELD_ORDER = ["id", "type", "subject", "for", "depth", "updated",
-               "salience", "status", "pin", "ttl_days", "locked",
-               "related"]
+               "decayed", "salience", "status", "pin", "ttl_days",
+               "locked", "related"]
 
 
 def parse_entry(text):
     """Return (frontmatter dict, body str). Values are str or list[str]."""
-    if not text.startswith("---"):
-        return {}, text
-    end = text.find("\n---", 3)
-    if end == -1:
-        return {}, text
-    raw = text[3:end]
-    body = text[end + 4:]
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text.strip()
+    end_idx = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx is None:
+        return {}, text.strip()
+    raw_lines = lines[1:end_idx]
+    body = "\n".join(lines[end_idx + 1:])
     fm = {}
-    for line in raw.splitlines():
+    for line in raw_lines:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -52,7 +57,9 @@ def dump_entry(fm, body):
     lines = ["---"]
     for key in keys:
         val = fm[key]
-        if isinstance(val, list):
+        if isinstance(val, bool):
+            rendered = "true" if val else "false"
+        elif isinstance(val, list):
             rendered = "[" + ", ".join(str(v) for v in val) + "]"
         else:
             rendered = str(val)

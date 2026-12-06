@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: python3 -m pip install pytest
+      - name: Run tests
+        run: python3 -m pytest tests/ -v
+      - name: Validate examples
+        run: |
+          for ex in examples/mini examples/multi examples/persona; do
+            python3 scripts/validate.py "$ex"
+          done
