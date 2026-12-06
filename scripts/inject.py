@@ -217,20 +217,29 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
     query_tokens = tokenize(raw_query)
     doc_tokens = {}
     kw_tokens = {}
+    has_extra_kw = False
     for e in entries:
         eid = e["id"]
         subj_extra = " ".join(_subject_tokens(e.get("subject", "")))
         evd = str(e.get("event_date", "") or "")
-        doc_tokens[eid] = tokenize(f"{bodies[eid]} {subj_extra} {evd}")
+        body_toks = tokenize(f"{bodies[eid]} {subj_extra} {evd}")
+        doc_tokens[eid] = body_toks
         raw_kws = [str(k) for k in (e.get("keywords") or []) if k]
         if raw_kws:
-            kw_tokens[eid] = tokenize(" ".join(raw_kws))
+            body_set = set(body_toks)
+            extra = [t for t in tokenize(" ".join(raw_kws))
+                     if t not in body_set]
+            kw_tokens[eid] = extra
+            if extra:
+                has_extra_kw = True
+        else:
+            kw_tokens[eid] = []
 
     scores = bm25_scores(query_tokens, doc_tokens)
-    if kw_tokens:
-        kw_scores = bm25_scores(query_tokens, kw_tokens)
+    if has_extra_kw:
+        kw_scores = bm25_scores(query_tokens, kw_tokens, k1=1.2, b=0.25)
         for eid, kscore in kw_scores.items():
-            scores[eid] = scores.get(eid, 0.0) + 0.85 * kscore
+            scores[eid] = scores.get(eid, 0.0) + 0.25 * kscore
 
     query_entities = extract_entities(raw_query)
     temporal_signals = (extract_temporal_signals(raw_query)
@@ -238,13 +247,6 @@ def _score_by_query_bm25(entries, bodies, raw_query, query_norm,
 
     for e in entries:
         eid = e["id"]
-        raw_kws = [normalize(str(k)) for k in (e.get("keywords") or []) if k]
-        if raw_kws and query_norm:
-            exact_kw_hits = sum(
-                1 for kw in raw_kws if len(kw) >= 2 and kw in query_norm)
-            if exact_kw_hits:
-                scores[eid] = scores.get(eid, 0.0) + exact_kw_hits * 1.0
-
         subj_hit = any(
             tok and tok in query_norm
             for tok in _subject_tokens(e.get("subject", "")))
