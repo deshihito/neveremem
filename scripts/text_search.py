@@ -276,9 +276,22 @@ def bm25_scores(query_tokens, doc_tokens_map, k1=1.5, b=0.75):
 
 
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+")
+USER_TURN_RE = re.compile(r"^\s*user\s*:", re.IGNORECASE)
+ASSISTANT_TURN_RE = re.compile(r"^\s*assistant\s*:", re.IGNORECASE)
 
 
-def _trim_ultra_long_line(line, max_tokens, query_tokens=None):
+def dialogue_role_target(query):
+    """Infer whether a dialogue query targets 'user' (1st-person) or 'assistant' (2nd-person)."""
+    if not query:
+        return None
+    if SECOND_PERSON_RE.search(query):
+        return "assistant"
+    if FIRST_PERSON_RE.search(query):
+        return "user"
+    return None
+
+
+def _trim_ultra_long_line(line, max_tokens, query_tokens=None, idf=None):
     """Extract the highest-matching sentence window from an ultra-long single line."""
     if max_tokens <= 0 or estimate_tokens(line) <= max_tokens:
         return line
@@ -296,7 +309,11 @@ def _trim_ultra_long_line(line, max_tokens, query_tokens=None):
     q_set = set(query_tokens) if query_tokens else set()
     scored = []
     for idx, s in enumerate(sents):
-        overlap = len(q_set & set(tokenize(s))) if q_set else 0
+        if q_set:
+            hits = q_set & set(tokenize(s))
+            overlap = sum(idf.get(t, 1.0) for t in hits) if idf else float(len(hits))
+        else:
+            overlap = 0.0
         scored.append((overlap, -idx, idx))
     scored.sort(reverse=True)
     # Pick best sentence and expand symmetrically within max_tokens
@@ -360,7 +377,7 @@ def split_passages_with_spans(text, window=4, stride=2, max_chars=900):
 
 def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
                           min_lines_to_pack=8, window=4, stride=2,
-                          max_entry_tokens=0, query_tokens=None):
+                          max_entry_tokens=0, query_tokens=None, idf=None):
     """Distill a long multi-line entry to its highest-scoring local passages.
 
     Concise entries (<= min_lines_to_pack non-empty lines and within
@@ -376,10 +393,22 @@ def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
     if not spans:
         return body
 
+    # When ultra-long turns forced 1-line spans (avg < 2 lines/span), consider
+    # extra positive-scoring spans so concise dialogue turns can fill budget
+    # alongside trimmed long turns. Multi-line windows keep exact max_passages
+    # so normal entries stay compact under tight global budgets.
+    avg_span_lines = sum(en - st for st, en, _ in spans) / len(spans)
+    single_line_spans = avg_span_lines < 2.0
+    pool_limit = (
+        max(max_passages + 2, 6)
+        if (max_entry_tokens > 0 and single_line_spans)
+        else max(1, max_passages)
+    )
     ranked_idxs = sorted(
-        (idx for idx in passage_scores_by_idx if 0 <= idx < len(spans)),
+        (idx for idx in passage_scores_by_idx
+         if 0 <= idx < len(spans) and passage_scores_by_idx[idx] > 0.0),
         key=lambda i: (-passage_scores_by_idx[i], i),
-    )[:max(1, max_passages)]
+    )[:pool_limit]
     if not ranked_idxs:
         return body
 
@@ -387,36 +416,64 @@ def pack_focused_passages(body, passage_scores_by_idx, max_passages=2,
     # Estimate ultra-long lines using their post-trim cap so a long answer turn is not
     # dropped before sentence extraction can shrink it to fit.
     chosen_idxs = []
+    acc_lines = set()
     if max_entry_tokens > 0:
         per_line_cap = max(80, max_entry_tokens // 2) if len(spans) > 1 else max(80, max_entry_tokens)
-        acc_lines = set()
-        for idx in ranked_idxs:
+        line_cost = [min(estimate_tokens(ln), per_line_cap) for ln in lines]
+        for rank_pos, idx in enumerate(ranked_idxs):
             st, en, _ = spans[idx]
+            span_toks = sum(line_cost[li] for li in range(st, en))
+            # Beyond max_passages, only pack concise turns (<=120 tok) so
+            # bloated long essays never consume global budget needed by other entries.
+            if rank_pos >= max_passages and span_toks > 120:
+                continue
             cand_lines = acc_lines | set(range(st, en))
-            cand_toks = sum(min(estimate_tokens(lines[li]), per_line_cap) for li in cand_lines)
+            cand_toks = sum(line_cost[li] for li in cand_lines)
             if chosen_idxs and cand_toks > max_entry_tokens:
                 continue
             chosen_idxs.append(idx)
             acc_lines = cand_lines
+        # QA-pair continuity for single-line dialogue spans: when an Assistant
+        # turn is selected, attach its immediately preceding User prompt if it
+        # fits within max_entry_tokens (cheap ~50 tok, prevents orphan replies).
+        if single_line_spans:
+            used_toks = sum(line_cost[li] for li in acc_lines)
+            for idx in chosen_idxs:
+                st, _en, _ = spans[idx]
+                prev_li = st - 1
+                if (prev_li >= 0 and prev_li not in acc_lines
+                        and ASSISTANT_TURN_RE.match(lines[st])
+                        and USER_TURN_RE.match(lines[prev_li])):
+                    c = line_cost[prev_li]
+                    if used_toks + c <= max_entry_tokens:
+                        acc_lines.add(prev_li)
+                        used_toks += c
     else:
-        chosen_idxs = ranked_idxs
+        chosen_idxs = ranked_idxs[:max(1, max_passages)]
         per_line_cap = 0
+        for idx in chosen_idxs:
+            st, en, _ = spans[idx]
+            acc_lines.update(range(st, en))
 
-    # Merge overlapping or adjacent line ranges in original order
-    intervals = sorted((spans[i][0], spans[i][1]) for i in chosen_idxs)
-    merged = [intervals[0]]
-    for st, en in intervals[1:]:
-        prev_st, prev_en = merged[-1]
-        if st <= prev_en + 1:
-            merged[-1] = (prev_st, max(prev_en, en))
+    # Merge contiguous line indices into ordered [st, en) intervals
+    sorted_lines = sorted(acc_lines)
+    merged = []
+    cur_st = sorted_lines[0]
+    cur_en = cur_st + 1
+    for li in sorted_lines[1:]:
+        if li <= cur_en + 1:
+            cur_en = li + 1
         else:
-            merged.append((st, en))
+            merged.append((cur_st, cur_en))
+            cur_st = li
+            cur_en = li + 1
+    merged.append((cur_st, cur_en))
 
     if max_entry_tokens > 0:
         parts = []
         for st, en in merged:
             seg_lines = [
-                _trim_ultra_long_line(lines[li], per_line_cap, query_tokens)
+                _trim_ultra_long_line(lines[li], per_line_cap, query_tokens, idf=idf)
                 for li in range(st, en)
             ]
             parts.append("\n".join(seg_lines))

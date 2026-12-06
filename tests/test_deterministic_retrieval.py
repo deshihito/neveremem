@@ -385,3 +385,30 @@ def test_token_bounded_packing_handles_ultra_long_dialogue_turns(tmp_path):
     assert "Pacific State University" in r.stdout
 
 
+def test_dialogue_role_alignment_prioritizes_concise_user_turns_over_assistant_essays(tmp_path):
+    """First-person queries prioritize concise User facts over 500-token Assistant essays."""
+    repo = tmp_path / "mem-role-align"
+    essay = " ".join([
+        f"Yoga guide paragraph {i}: stretching and yoga routines for home yoga practice."
+        for i in range(1, 55)
+    ])
+    body = "\n".join([
+        "User: Can you give me some general fitness tips?",
+        f"Assistant: {essay}",
+        "User: I actually take yoga classes using the Down Dog app at home.",
+        f"Assistant: {essay}",
+        "User: Thanks for the advice on schedules.",
+        f"Assistant: {essay}",
+    ])
+    _write_entry(repo, "yoga-sess", body=body)
+    assert run_script("build_index.py", repo).returncode == 0
+
+    r = run_script(
+        "inject.py", repo, "--profile", "agent",
+        "--max-tokens", "600", "--query", "Where do I take yoga classes?",
+    )
+    assert r.returncode == 0
+    assert "Down Dog" in r.stdout
+
+
+
