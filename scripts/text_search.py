@@ -275,9 +275,13 @@ def bm25_scores(query_tokens, doc_tokens_map, k1=1.5, b=0.75):
     return scores
 
 
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+")
-USER_TURN_RE = re.compile(r"^\s*user\s*:", re.IGNORECASE)
-ASSISTANT_TURN_RE = re.compile(r"^\s*assistant\s*:", re.IGNORECASE)
+SENTENCE_SPLIT_RE = re.compile(r"(?:(?<=[.!?])\s+|(?<=[。！？])\s*)")
+USER_TURN_RE = re.compile(
+    r"^\s*(?:user|ユーザー|ユーザ|人間)\s*[:：]", re.IGNORECASE
+)
+ASSISTANT_TURN_RE = re.compile(
+    r"^\s*(?:assistant|アシスタント|AI|モデル)\s*[:：]", re.IGNORECASE
+)
 NEW_ADVICE_REQUEST_RE = re.compile(
     r"\b(?:(?:can|could|would)\s+you\s+(?:recommend|suggest|give\s+me|help\s+me|share|find)|"
     r"do\s+you\s+(?:have\s+any|think))\b",
@@ -288,19 +292,35 @@ PAST_ASSISTANT_RECALL_RE = re.compile(
     r"we\s+(?:talked|discussed)|you\s+(?:recommended|suggested|mentioned|told|provided|listed|gave|said))\b",
     re.IGNORECASE,
 )
+JA_PAST_ASSISTANT_RECALL_RE = re.compile(
+    r"(?:前回(?:の会話|話した|教えて|おすすめ|提案|挙げた|言った)|"
+    r"前に(?:教えて|おすすめ|提案|挙げた|言った)|"
+    r"さっき(?:教えて|言った)|思い出させて|"
+    r"何を(?:おすすめ|提案|紹介)した)"
+)
+JA_NEW_ADVICE_REQUEST_RE = re.compile(
+    r"(?:(?:おすすめ|お勧め|オススメ|提案|紹介|アドバイス)(?:して|教えて|ある|ない|できる|ください)|"
+    r"どう思う|どれがいい)"
+)
+JA_FIRST_PERSON_RE = re.compile(
+    r"(?:私|わたし|僕|ぼく|俺|おれ|自分|うち)(?:の|は|が|も|って|を|に)"
+)
+JA_SECOND_PERSON_RE = re.compile(
+    r"(?:あなた|君|きみ|お前|そちら)(?:の|は|が|も|って|を|に)"
+)
 
 
 def dialogue_role_target(query):
     """Infer whether a dialogue query targets 'user' (1st-person) or 'assistant' (2nd-person)."""
     if not query:
         return None
-    if PAST_ASSISTANT_RECALL_RE.search(query):
+    if PAST_ASSISTANT_RECALL_RE.search(query) or JA_PAST_ASSISTANT_RECALL_RE.search(query):
         return "assistant"
-    if NEW_ADVICE_REQUEST_RE.search(query):
+    if NEW_ADVICE_REQUEST_RE.search(query) or JA_NEW_ADVICE_REQUEST_RE.search(query):
         return "user"
-    if SECOND_PERSON_RE.search(query):
+    if SECOND_PERSON_RE.search(query) or JA_SECOND_PERSON_RE.search(query):
         return "assistant"
-    if FIRST_PERSON_RE.search(query):
+    if FIRST_PERSON_RE.search(query) or JA_FIRST_PERSON_RE.search(query):
         return "user"
     return None
 
@@ -313,12 +333,17 @@ def _trim_ultra_long_line(line, max_tokens, query_tokens=None, idf=None):
     rest = line
     m = SPEAKER_LINE_RE.match(line)
     if m:
-        prefix = f"{m.group(1)}: "
+        sep = "：" if "：" in line[:len(m.group(1)) + 2] else ": "
+        prefix = f"{m.group(1)}{sep}"
         rest = m.group(2)
     sents = [s.strip() for s in SENTENCE_SPLIT_RE.split(rest) if s.strip()]
     if len(sents) <= 1:
-        # Hard char fallback preserving prefix
-        char_cap = max(80, max_tokens * 4 - len(prefix))
+        # Hard char fallback preserving prefix (account for CJK 1-char ~= 1-tok density)
+        cjk_cnt = sum(1 for ch in rest if "\u3000" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af")
+        cjk_ratio = cjk_cnt / max(1, len(rest))
+        chars_per_tok = 1.0 + 3.0 * (1.0 - cjk_ratio)
+        rem_toks = max(20, max_tokens - estimate_tokens(prefix))
+        char_cap = max(40, int(rem_toks * chars_per_tok))
         return prefix + rest[:char_cap].rstrip() + "..."
     q_set = set(query_tokens) if query_tokens else set()
     scored = []
@@ -342,7 +367,13 @@ def _trim_ultra_long_line(line, max_tokens, query_tokens=None, idf=None):
                     chosen.add(cand)
                     used += t
     ordered = [sents[i] for i in sorted(chosen)]
-    return prefix + " ".join(ordered)
+    # Join CJK sentences without inserting extraneous ASCII spaces
+    parts = []
+    for i, s in enumerate(ordered):
+        if i > 0 and not ordered[i - 1].endswith(("。", "！", "？")):
+            parts.append(" ")
+        parts.append(s)
+    return prefix + "".join(parts)
 
 
 def split_passages(text, window=4, stride=2, max_chars=900):
@@ -622,7 +653,9 @@ def split_query_clauses(raw_query):
     return clauses if len(clauses) >= 2 else []
 
 
-SPEAKER_LINE_RE = re.compile(r"^([A-Z][A-Za-z0-9_-]{1,24}):\s*(.+)$")
+SPEAKER_LINE_RE = re.compile(
+    r"^([A-Z][A-Za-z0-9_-]{1,24}|[\u3040-\u30ff\u3400-\u9fff]{1,12})[:：]\s*(.+)$"
+)
 FIRST_PERSON_RE = re.compile(r"\b(?:i|i'm|i've|i'd|i'll|my|me|myself)\b", re.IGNORECASE)
 SECOND_PERSON_RE = re.compile(r"\b(?:you|you're|you've|your|yourself)\b", re.IGNORECASE)
 
@@ -647,14 +680,14 @@ def speaker_alignment_score(passage_text, query_entities, content_tokens):
         content_overlap = len(content_tokens & utt_toks) if content_tokens else 0
         if speaker in query_entities:
             matched_speaker = True
-            has_1p = bool(FIRST_PERSON_RE.search(utt))
+            has_1p = bool(FIRST_PERSON_RE.search(utt) or JA_FIRST_PERSON_RE.search(utt))
             if has_1p and content_overlap >= 1:
                 score += 1.0 + 0.35 * min(content_overlap, 3)
             elif has_1p:
                 score += 0.25
             elif content_overlap >= 1:
                 score += 0.45
-        elif content_overlap >= 1 and SECOND_PERSON_RE.search(utt):
+        elif content_overlap >= 1 and (SECOND_PERSON_RE.search(utt) or JA_SECOND_PERSON_RE.search(utt)):
             score += 0.30
     return score if matched_speaker or score > 0.0 else 0.0
 

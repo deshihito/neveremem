@@ -32,6 +32,8 @@ def main():
     parser.add_argument("repo", help="Path to memory repository")
     parser.add_argument("--threshold", type=float, default=0.35,
                         help="Minimum Jaccard similarity (default: 0.35)")
+    parser.add_argument("--cross-subject", action="store_true",
+                        help="Also report high-similarity pairs across different type/subject")
     args = parser.parse_args()
 
     entries_dir = Path(args.repo) / "entries"
@@ -53,18 +55,24 @@ def main():
         })
 
     pairs = []
+    cross_thresh = max(args.threshold + 0.15, 0.50)
     for i in range(len(items)):
         for j in range(i + 1, len(items)):
             a, b = items[i], items[j]
-            if a["type"] != b["type"] or a["subject"] != b["subject"]:
+            same_scope = a["type"] == b["type"] and a["subject"] == b["subject"]
+            if not same_scope and not args.cross_subject:
                 continue
             score = jaccard(a["tokens"], b["tokens"])
-            if score >= args.threshold:
-                pairs.append((score, a["id"], b["id"], a["type"], a["subject"]))
+            needed = args.threshold if same_scope else cross_thresh
+            if score >= needed:
+                tag = f"{a['type']} / {a['subject']}" if same_scope else (
+                    f"cross-scope: {a['type']}/{a['subject']} vs {b['type']}/{b['subject']}"
+                )
+                pairs.append((score, a["id"], b["id"], tag))
 
     pairs.sort(key=lambda p: (-p[0], p[1], p[2]))
-    for score, id_a, id_b, etype, subj in pairs:
-        print(f"{score:.2f}\t{id_a}\t{id_b}\t({etype} / {subj})")
+    for score, id_a, id_b, tag in pairs:
+        print(f"{score:.2f}\t{id_a}\t{id_b}\t({tag})")
     print(f"candidates={len(pairs)}")
     return 1 if pairs else 0
 
