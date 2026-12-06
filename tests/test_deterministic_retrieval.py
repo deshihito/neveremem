@@ -411,4 +411,18 @@ def test_dialogue_role_alignment_prioritizes_concise_user_turns_over_assistant_e
     assert "Down Dog" in r.stdout
 
 
+def test_dialogue_role_target_distinguishes_advice_requests_from_past_recall():
+    """Present 'Can you recommend...' targets user preferences; 'remind me / you recommended' targets assistant."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    from text_search import dialogue_role_target
+
+    assert dialogue_role_target("Can you recommend a movie for me to watch tonight?") == "user"
+    assert dialogue_role_target("Could you suggest accessories for my photography setup?") == "user"
+    assert dialogue_role_target("Can you remind me of the restaurant you recommended last time?") == "assistant"
+    assert dialogue_role_target("What was the 7th job in the list you provided?") == "assistant"
+    assert dialogue_role_target("Where do I take yoga classes?") == "user"
+
+
+
 
