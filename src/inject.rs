@@ -2923,7 +2923,9 @@ pub fn run(args: &[String]) -> i32 {
         let mut score_map: HashMap<String, f64> = HashMap::new();
         let mut bm25_details: Option<Bm25Details> = None;
 
+        let mut match_all_allowed: Option<HashSet<String>> = None;
         if !terms.is_empty() {
+            let mut allowed = HashSet::new();
             for e in &pool {
                 let hits = term_hits(e, &bodies[&e.id], &terms);
                 if match_mode == "all" && hits < terms.len() {
@@ -2931,7 +2933,11 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 if hits > 0 {
                     *score_map.entry(e.id.clone()).or_insert(0.0) += (hits as f64) * 3.0;
+                    allowed.insert(e.id.clone());
                 }
+            }
+            if match_mode == "all" {
+                match_all_allowed = Some(allowed);
             }
         }
         if !query_norm.is_empty() {
@@ -2964,7 +2970,16 @@ pub fn run(args: &[String]) -> i32 {
             None
         };
         if let Some(ref hctx) = hybrid_ctx {
-            apply_entry_hybrid_rrf(&pool, &mut score_map, hctx);
+            if let Some(ref allowed) = match_all_allowed {
+                let filtered_pool: Vec<EntryMeta> = pool
+                    .iter()
+                    .filter(|e| allowed.contains(&e.id))
+                    .cloned()
+                    .collect();
+                apply_entry_hybrid_rrf(&filtered_pool, &mut score_map, hctx);
+            } else {
+                apply_entry_hybrid_rrf(&pool, &mut score_map, hctx);
+            }
         }
 
         let mut scored: Vec<(f64, EntryMeta)> = Vec::new();
