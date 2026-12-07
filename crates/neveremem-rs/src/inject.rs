@@ -463,7 +463,14 @@ pub fn score_by_query_bm25_detailed(
                 .entry(*pidx)
                 .or_insert(0.0) += *psc;
             let cur = best_p.get(eid).copied().unwrap_or(0.0);
-            if *psc > cur {
+            let is_better = *psc > cur
+                || (*psc == cur
+                    && *psc > 0.0
+                    && best_passage_pid
+                        .get(eid)
+                        .map(|(_, prev_idx)| *pidx < *prev_idx)
+                        .unwrap_or(true));
+            if is_better {
                 best_p.insert(eid.clone(), *psc);
                 best_passage_pid.insert(eid.clone(), (eid.clone(), *pidx));
             }
