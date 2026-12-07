@@ -1259,7 +1259,9 @@ fn pack_global_small_budget(
                 }
             } else if let Some(pset) = picked_by_entry.get(eid) {
                 let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
-                cost += if adj { 1 } else { 2 }; // "\n" or "\n...\n" separator
+                if !adj {
+                    cost += 2; // "\n...\n" separator
+                }
             }
             if !picked_by_entry.is_empty() && used + cost > budget {
                 continue;
@@ -1302,7 +1304,9 @@ fn pack_global_small_budget(
             }
         } else if let Some(pset) = picked_by_entry.get(&eid) {
             let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
-            cost += if adj { 1 } else { 2 };
+            if !adj {
+                cost += 2;
+            }
         }
         let set = picked_by_entry.entry(eid.clone()).or_default();
         if new_entry && has_hdr {
