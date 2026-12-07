@@ -1193,7 +1193,10 @@ fn pack_global_small_budget(
         }
         // Preserve entries matched only via metadata/keywords/graph prior even if no body line matched directly
         if e_norm > 0.0 && !lines.iter().enumerate().any(|(li, _)| line_score.contains_key(&(eid.clone(), li))) {
-            let fallback_li = if has_hdr && lines.len() > 1 { 1 } else { 0 };
+            let line0_is_hdr = lines.len() > 1
+                && estimate_tokens(&lines[0]) <= 18
+                && (lines[0].starts_with('[') || lines[0].starts_with('#'));
+            let fallback_li = if line0_is_hdr { 1 } else { 0 };
             line_score.insert((eid.clone(), fallback_li), 0.85 * e_norm);
         }
     }
