@@ -1182,7 +1182,7 @@ fn compress_line_shannon(
             && clean.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
             && !matches!(low.as_str(), "i" | "i'm" | "i've" | "i'd" | "i'll" | "image");
         prev_ended_sent = ends_sent;
-        if is_shannon_stop(&low) || clean.len() <= 1 {
+        if is_shannon_stop(&low) || (!is_num && clean.len() <= 1) {
             continue;
         }
         let v = if is_num || is_ent || is_always_keep(&low) {
