@@ -874,10 +874,13 @@ def write_neveremem_repos(
 
         if out_hybrid_dir is not None:
             repo = out_hybrid_dir / f"conv_{ci}"
-            if repo.exists():
-                shutil.rmtree(repo)
-            if episodes_base_dir is not None and (episodes_base_dir / f"conv_{ci}").exists():
-                shutil.copytree(episodes_base_dir / f"conv_{ci}", repo)
+            src_ep = (episodes_base_dir / f"conv_{ci}") if episodes_base_dir is not None else None
+            same_dir = src_ep is not None and src_ep.exists() and repo.exists() and src_ep.resolve() == repo.resolve()
+            if not same_dir:
+                if repo.exists():
+                    shutil.rmtree(repo)
+                if src_ep is not None and src_ep.exists():
+                    shutil.copytree(src_ep, repo)
             write_fact_entries(repo, prefix="facts-s", etype="fact", salience=4, link_ep=True)
             if neveremem_bin:
                 subprocess.run([neveremem_bin, "distill", str(repo), "--all", "--json"], capture_output=True, text=True, check=True)
