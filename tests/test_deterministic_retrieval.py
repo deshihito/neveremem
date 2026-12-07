@@ -506,6 +506,54 @@ def test_find_duplicates_cross_subject_opt_in(tmp_path):
     assert "fact-a" in r_cross.stdout and "pref-b" in r_cross.stdout
 
 
+def test_small_budget_global_line_packing_multi_entry_and_temporal_header(tmp_path):
+    """Under <=500 tok budget, cross-entry line packing surfaces facts from multiple entries within budget."""
+    repo = tmp_path / "mem-small-pack"
+    filler = [
+        f"Filler chatter line number {i} about ordinary afternoon weather and errands."
+        for i in range(1, 22)
+    ]
+    body_a = "\n".join(
+        ["[Session 1: 8 May, 2023]"]
+        + filler[:10]
+        + ["Alice adopted a golden retriever puppy named Mochi in Portland."]
+        + filler[10:]
+    )
+    body_b = "\n".join(
+        ["[Session 2: 19 June, 2023]"]
+        + filler[:10]
+        + ["Alice signed up Mochi for Saturday agility classes at Riverfront Park."]
+        + filler[10:]
+    )
+    _write_entry(repo, "ep-a", etype="episode", subject="user", body=body_a)
+    _write_entry(repo, "ep-b", etype="episode", subject="user", body=body_b)
+    assert run_script("build_index.py", repo).returncode == 0
+
+    r = run_script(
+        "inject.py",
+        repo,
+        "--profile", "agent",
+        "--query", "What puppy did Alice adopt and where does Mochi take agility classes?",
+        "--max-tokens", "250",
+    )
+    assert r.returncode == 0, r.stderr
+    assert "golden retriever puppy named Mochi" in r.stdout
+    assert "Saturday agility classes at Riverfront Park" in r.stdout
+    assert len(r.stdout.split()) <= 260
+
+    r_temp = run_script(
+        "inject.py",
+        repo,
+        "--profile", "agent",
+        "--query", "When did Alice adopt Mochi?",
+        "--max-tokens", "200",
+    )
+    assert r_temp.returncode == 0, r_temp.stderr
+    assert "[Session 1: 8 May, 2023]" in r_temp.stdout
+    assert "golden retriever puppy named Mochi" in r_temp.stdout
+
+
+
 
 
 

@@ -9,8 +9,9 @@ use crate::frontmatter::{fm_get_list, fm_get_str, parse_entry, FmValue, Frontmat
 use crate::text_search::{
     assistant_turn_re, bipartite_ppr_scores, bm25_scores, dialogue_role_target, estimate_tokens,
     extract_entities, extract_temporal_signals, fuzzy_recover_tokens, jp_stop_bigrams, normalize,
-    pack_focused_passages, speaker_alignment_score, split_passages, split_query_clauses,
-    temporal_match_boost, tokenize, user_turn_re, TemporalSignals,
+    pack_focused_passages, speaker_alignment_score, split_passages, split_passages_with_spans,
+    split_query_clauses, temporal_match_boost, tokenize, trim_ultra_long_line, user_turn_re,
+    TemporalSignals,
 };
 use crate::util::{sorted_md_files, SimpleDate};
 
@@ -948,6 +949,427 @@ fn apply_budget_and_cap(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn pack_global_small_budget(
+    direct: &[EntryMeta],
+    score_map: &HashMap<String, f64>,
+    bodies: &HashMap<String, String>,
+    det: &Bm25Details,
+    temporal_signals: Option<&TemporalSignals>,
+    raw_query: &str,
+    budget: usize,
+    max_related: usize,
+) -> Option<(Vec<EntryMeta>, HashMap<String, String>)> {
+    if direct.is_empty() || budget == 0 || det.effective_q_set.is_empty() {
+        return None;
+    }
+    let cand_entries: Vec<&EntryMeta> = direct.iter().take(max_related.clamp(20, 30)).collect();
+    let total_raw_toks: usize = cand_entries.iter().map(|e| estimate_tokens(&bodies[&e.id])).sum();
+    let has_multiline = cand_entries
+        .iter()
+        .any(|e| bodies[&e.id].lines().filter(|l| !l.trim().is_empty()).count() > 4);
+    if total_raw_toks <= budget || !has_multiline {
+        return None;
+    }
+
+    let q_vec: Vec<String> = {
+        let mut v: Vec<String> = det.effective_q_set.iter().cloned().collect();
+        v.sort();
+        v
+    };
+    let q_entities = extract_entities(raw_query);
+    let content_toks: HashSet<String> = det.effective_q_set.difference(&q_entities).cloned().collect();
+    let role_tgt = dialogue_role_target(raw_query);
+    let is_temporal_q = temporal_signals.map(|ts| ts.is_temporal).unwrap_or(false);
+    let per_line_cap = (budget / 3).clamp(90, 240);
+
+    // Split each candidate entry into lines and build line-level token map
+    let mut entry_lines: HashMap<String, Vec<String>> = HashMap::new();
+    let mut entry_has_hdr: HashMap<String, bool> = HashMap::new();
+    let mut entry_line_cost: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut line_toks_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut line_toks_set: HashMap<(String, usize), HashSet<String>> = HashMap::new();
+    let mut line_passage_prior: HashMap<(String, usize), f64> = HashMap::new();
+
+    for e in &cand_entries {
+        let eid = &e.id;
+        let lines: Vec<String> = bodies[eid]
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let has_hdr = lines.len() > 1
+            && estimate_tokens(&lines[0]) <= 18
+            && (lines[0].starts_with('[') || lines[0].starts_with('#'));
+        let auto_hdr = has_hdr && is_temporal_q;
+        let costs: Vec<usize> = lines
+            .iter()
+            .map(|l| estimate_tokens(l).min(per_line_cap))
+            .collect();
+
+        // Map 4-line passage scores down to individual lines
+        if let Some(p_map) = det.passage_scores_by_entry.get(eid) {
+            let spans = split_passages_with_spans(&bodies[eid], 4, 2, 900);
+            for (&pidx, &psc) in p_map {
+                if let Some(&(st, en, _)) = spans.get(pidx) {
+                    for li in st..en.min(lines.len()) {
+                        let cur = line_passage_prior.entry((eid.clone(), li)).or_insert(0.0);
+                        if psc > *cur {
+                            *cur = psc;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (li, ln) in lines.iter().enumerate() {
+            if auto_hdr && li == 0 {
+                continue;
+            }
+            let toks = tokenize(ln);
+            let key_str = format!("{}#{}", eid, li);
+            line_toks_set.insert((eid.clone(), li), toks.iter().cloned().collect());
+            line_toks_map.insert(key_str, toks);
+        }
+        entry_has_hdr.insert(eid.clone(), auto_hdr);
+        entry_line_cost.insert(eid.clone(), costs);
+        entry_lines.insert(eid.clone(), lines);
+    }
+
+    if line_toks_map.is_empty() {
+        return None;
+    }
+
+    let mut line_bm25 = bm25_scores(&q_vec, &line_toks_map, 1.2, 0.35);
+
+    // Compute line-level DF across all terms (for IDF, rare-term filtering, and line-level PRF)
+    let n_lines = line_toks_map.len().max(1) as f64;
+    let mut all_line_df: HashMap<&str, usize> = HashMap::new();
+    for toks in line_toks_set.values() {
+        for t in toks {
+            *all_line_df.entry(t.as_str()).or_insert(0) += 1;
+        }
+    }
+    let q_idf: HashMap<String, f64> = det
+        .effective_q_set
+        .iter()
+        .map(|qt| {
+            let d = *all_line_df.get(qt.as_str()).unwrap_or(&0) as f64;
+            (qt.clone(), ((n_lines - d + 0.5) / (d + 0.5) + 1.0).ln())
+        })
+        .collect();
+
+    // Line-level PRF: expand from top-3 lines' rare bridge terms to catch multi-hop & paraphrase lines
+    if !line_bm25.is_empty() {
+        let mut top_l: Vec<(&String, f64)> = line_bm25.iter().map(|(k, &v)| (k, v)).collect();
+        top_l.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(b.0))
+        });
+        top_l.truncate(3);
+        let max_prf_df = ((n_lines * 0.12) as usize).max(2);
+        let mut prf_weights: BTreeMap<String, f64> = BTreeMap::new();
+        for (rk, (lkey, _)) in top_l.iter().enumerate() {
+            let decay = 1.0 / ((rk + 1) as f64);
+            if let Some(toks) = line_toks_map.get(*lkey) {
+                let uniq: HashSet<&String> = toks.iter().collect();
+                for t in uniq {
+                    if det.effective_q_set.contains(t) {
+                        continue;
+                    }
+                    let d = *all_line_df.get(t.as_str()).unwrap_or(&0);
+                    if d == 0 || d > max_prf_df {
+                        continue;
+                    }
+                    let idf = ((n_lines - (d as f64) + 0.5) / ((d as f64) + 0.5) + 1.0).ln();
+                    *prf_weights.entry(t.clone()).or_insert(0.0) += idf * decay;
+                }
+            }
+        }
+        let mut pw: Vec<(String, f64)> = prf_weights.into_iter().collect();
+        pw.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let prf_toks: Vec<String> = pw.into_iter().take(6).map(|(t, _)| t).collect();
+        if !prf_toks.is_empty() {
+            for (lkey, psc) in bm25_scores(&prf_toks, &line_toks_map, 1.2, 0.35) {
+                *line_bm25.entry(lkey).or_insert(0.0) += 0.30 * psc;
+            }
+        }
+    }
+
+    // Score each line with self BM25 + adjacent context smoothing + co-occurrence + speaker + temporal + priors
+    let mut line_score: HashMap<(String, usize), f64> = HashMap::new();
+    let max_entry_sc = cand_entries
+        .iter()
+        .map(|e| *score_map.get(&e.id).unwrap_or(&0.0))
+        .fold(0.0f64, f64::max)
+        .max(1e-6);
+    let high_df_cutoff = ((n_lines * 0.35) as usize).max(3);
+
+    for e in &cand_entries {
+        let eid = &e.id;
+        let Some(lines) = entry_lines.get(eid) else { continue };
+        let has_hdr = *entry_has_hdr.get(eid).unwrap_or(&false);
+        let start_li = if has_hdr { 1 } else { 0 };
+        let e_norm = *score_map.get(eid).unwrap_or(&0.0) / max_entry_sc;
+        let m = lines.len();
+
+        let raw_b: Vec<f64> = (0..m)
+            .map(|li| {
+                if has_hdr && li == 0 {
+                    0.0
+                } else {
+                    *line_bm25.get(&format!("{}#{}", eid, li)).unwrap_or(&0.0)
+                }
+            })
+            .collect();
+
+        for li in start_li..m {
+            let self_b = raw_b[li];
+            let prev_b = if li > start_li { raw_b[li - 1] } else { 0.0 };
+            let next_b = if li + 1 < m { raw_b[li + 1] } else { 0.0 };
+            let adj_b = 0.38 * prev_b + 0.38 * next_b;
+
+            let mut cooc = 0.0;
+            if let Some(tset) = line_toks_set.get(&(eid.clone(), li)) {
+                let mut m_cnt = 0usize;
+                let mut rare_cnt = 0usize;
+                let mut idf_s = 0.0;
+                for qt in &det.effective_q_set {
+                    if tset.contains(qt) {
+                        m_cnt += 1;
+                        let d = *all_line_df.get(qt.as_str()).unwrap_or(&0);
+                        if d <= high_df_cutoff {
+                            rare_cnt += 1;
+                        }
+                        idf_s += q_idf[qt];
+                    }
+                }
+                if m_cnt >= 2 && rare_cnt >= 1 {
+                    cooc = idf_s * ((m_cnt as f64) / (det.effective_q_set.len() as f64));
+                }
+            }
+
+            let sp_sc = if !q_entities.is_empty() && lines[li].contains(':') {
+                speaker_alignment_score(&lines[li], &q_entities, &content_toks)
+            } else {
+                0.0
+            };
+
+            let t_line_boost = if is_temporal_q && (self_b > 0.0 || adj_b > 0.0) {
+                if extract_temporal_signals(&lines[li]).is_temporal {
+                    0.65
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let p_prior = *line_passage_prior.get(&(eid.clone(), li)).unwrap_or(&0.0);
+            let mut sc = self_b
+                + adj_b
+                + 0.45 * cooc
+                + 0.65 * sp_sc
+                + t_line_boost
+                + 0.22 * p_prior
+                + 0.85 * e_norm;
+
+            match role_tgt {
+                Some("user") if user_turn_re().is_match(&lines[li]) => sc = sc * 1.45 + 0.25,
+                Some("assistant") if assistant_turn_re().is_match(&lines[li]) && sc > 0.0 => sc *= 1.30,
+                _ => {}
+            }
+
+            if self_b > 0.0 || adj_b > 0.0 || sp_sc > 0.0 || p_prior > 0.0 {
+                line_score.insert((eid.clone(), li), sc);
+            }
+        }
+    }
+
+    if line_score.is_empty() {
+        return None;
+    }
+
+    // Clause top entries for multi-hop coverage bonus
+    let mut clause_covered: Vec<bool> = vec![false; det.clause_scores.len()];
+    let mut clause_top: Vec<HashMap<String, f64>> = Vec::with_capacity(det.clause_scores.len());
+    for c_map in &det.clause_scores {
+        let mut items: Vec<(String, f64)> = c_map.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        items.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        items.truncate(2);
+        clause_top.push(items.into_iter().collect());
+    }
+
+    // Build candidate pool of top 90 lines globally
+    let mut cand_lines: Vec<((String, usize), f64)> = line_score.iter().map(|(k, &v)| (k.clone(), v)).collect();
+    cand_lines.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    cand_lines.truncate(90);
+
+    // Greedy global knapsack with submodular query-term & clause coverage and strict budget accounting
+    let mut picked_by_entry: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
+    let mut rem_w: HashMap<String, f64> = det.effective_q_set.iter().map(|t| (t.clone(), 1.0)).collect();
+    let mut used = 0usize;
+    let mut pool = cand_lines;
+
+    while !pool.is_empty() {
+        let mut best_i: Option<usize> = None;
+        let mut best_val = -1e9f64;
+
+        for (idx, ((eid, li), base_sc)) in pool.iter().enumerate() {
+            let already_picked = picked_by_entry.get(eid).map(|s| s.contains(li)).unwrap_or(false);
+            if already_picked {
+                continue;
+            }
+            let costs = &entry_line_cost[eid];
+            let has_hdr = entry_has_hdr[eid];
+            let new_entry = !picked_by_entry.contains_key(eid);
+            let mut cost = costs[*li];
+            if new_entry {
+                if !picked_by_entry.is_empty() {
+                    cost += 1; // block separator "\n\n"
+                }
+                if has_hdr {
+                    cost += costs[0] + 1;
+                }
+            } else if let Some(pset) = picked_by_entry.get(eid) {
+                let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
+                if !adj {
+                    cost += 2; // "\n...\n" separator
+                }
+            }
+            if !picked_by_entry.is_empty() && used + cost > budget {
+                continue;
+            }
+            let mut uncov = 0.0;
+            if let Some(tset) = line_toks_set.get(&(eid.clone(), *li)) {
+                for qt in &det.effective_q_set {
+                    if tset.contains(qt) {
+                        uncov += q_idf[qt] * rem_w[qt];
+                    }
+                }
+            }
+            let mut c_bonus = 0.0f64;
+            for (ci, ctop) in clause_top.iter().enumerate() {
+                if !clause_covered[ci] {
+                    if let Some(&csc) = ctop.get(eid) {
+                        c_bonus = c_bonus.max(0.25 * csc);
+                    }
+                }
+            }
+            let val = (*base_sc + 0.55 * uncov + c_bonus) / (cost.max(1) as f64).powf(0.22);
+            if val > best_val {
+                best_val = val;
+                best_i = Some(idx);
+            }
+        }
+
+        let Some(bi) = best_i else { break };
+        let ((eid, li), _) = pool.remove(bi);
+        let costs = &entry_line_cost[&eid];
+        let has_hdr = entry_has_hdr[&eid];
+        let new_entry = !picked_by_entry.contains_key(&eid);
+        let mut cost = costs[li];
+        if new_entry {
+            if !picked_by_entry.is_empty() {
+                cost += 1;
+            }
+            if has_hdr {
+                cost += costs[0] + 1;
+            }
+        } else if let Some(pset) = picked_by_entry.get(&eid) {
+            let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
+            if !adj {
+                cost += 2;
+            }
+        }
+        let set = picked_by_entry.entry(eid.clone()).or_default();
+        if new_entry && has_hdr {
+            set.insert(0);
+        }
+        set.insert(li);
+        used += cost;
+
+        if let Some(tset) = line_toks_set.get(&(eid.clone(), li)) {
+            for qt in &det.effective_q_set {
+                if tset.contains(qt) {
+                    if let Some(w) = rem_w.get_mut(qt) {
+                        *w *= 0.25;
+                    }
+                }
+            }
+        }
+        for (ci, ctop) in clause_top.iter().enumerate() {
+            if ctop.contains_key(&eid) {
+                clause_covered[ci] = true;
+            }
+        }
+        if used + 12 >= budget {
+            break;
+        }
+    }
+
+    if picked_by_entry.is_empty() {
+        return None;
+    }
+
+    // Reconstruct selected entries in direct rank order and render compact bodies
+    let mut selected_entries: Vec<EntryMeta> = Vec::new();
+    let mut packed_bodies: HashMap<String, String> = HashMap::new();
+    for e in &cand_entries {
+        let Some(picked_set) = picked_by_entry.get(&e.id) else { continue };
+        let lines = &entry_lines[&e.id];
+        let sorted_li: Vec<usize> = picked_set.iter().copied().collect();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        let mut cur_st = sorted_li[0];
+        let mut cur_en = cur_st + 1;
+        for &li in &sorted_li[1..] {
+            if li <= cur_en {
+                cur_en = li + 1;
+            } else {
+                merged.push((cur_st, cur_en));
+                cur_st = li;
+                cur_en = li + 1;
+            }
+        }
+        merged.push((cur_st, cur_en));
+        let parts: Vec<String> = merged
+            .into_iter()
+            .map(|(st, en)| {
+                (st..en)
+                    .map(|li| {
+                        trim_ultra_long_line(
+                            &lines[li],
+                            per_line_cap,
+                            Some(&det.effective_q_set),
+                            Some(&q_idf),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        packed_bodies.insert(e.id.clone(), parts.join("\n...\n"));
+        selected_entries.push((*e).clone());
+    }
+    Some((selected_entries, packed_bodies))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn search_archive(
     root: &Path,
     interlocutor: Option<&str>,
@@ -1462,73 +1884,97 @@ pub fn run(args: &[String]) -> i32 {
             scored.iter().map(|(_, e)| e.clone()).collect()
         };
 
-        if cfg.passage_packing && cfg.max_tokens > 0 {
+        let mut used_global_small_pack = false;
+        if cfg.passage_packing && cfg.max_tokens > 0 && cfg.max_tokens <= 1200 {
             if let Some(ref det) = bm25_details {
-                if !det.passage_scores_by_entry.is_empty() {
-                    let q_idf_map: Option<HashMap<String, f64>> = if !det.effective_q_set.is_empty() {
-                        Some(
-                            det.effective_q_set
-                                .iter()
-                                .map(|qt| {
-                                    let d = *det.df.get(qt).unwrap_or(&0) as f64;
-                                    let n = det.n_docs.max(1) as f64;
-                                    (qt.clone(), ((n - d + 0.5) / (d + 0.5) + 1.0).ln())
-                                })
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
-                    let rank_by_id: HashMap<&str, usize> =
-                        direct.iter().enumerate().map(|(i, e)| (e.id.as_str(), i)).collect();
-                    let budget = cfg.max_tokens;
-                    let role_tgt = dialogue_role_target(&raw_query);
-                    let preserve_long = role_tgt == Some("assistant");
-                    let compact_asst = role_tgt == Some("user");
-                    for e in &pool {
-                        if let Some(p_sc) = det.passage_scores_by_entry.get(&e.id) {
-                            let rk = *rank_by_id.get(e.id.as_str()).unwrap_or(&99);
-                            let (max_p, tok_cap) = if rk < 2 {
-                                let cap = if preserve_long {
-                                    (budget / 2).max(500).min(1400)
-                                } else {
-                                    (budget / 4).max(280).min(650)
-                                };
-                                (4, cap)
-                            } else if rk < 5 {
-                                (3, (budget / 6).max(200).min(480))
-                            } else {
-                                (2, (budget / 10).max(140).min(320))
-                            };
-                            let packed = pack_focused_passages(
-                                &bodies[&e.id],
-                                p_sc,
-                                max_p,
-                                8,
-                                4,
-                                2,
-                                tok_cap,
-                                if det.effective_q_set.is_empty() { None } else { Some(&det.effective_q_set) },
-                                q_idf_map.as_ref(),
-                                preserve_long,
-                                compact_asst,
-                            );
-                            render_bodies.insert(e.id.clone(), packed);
-                        }
+                if let Some((sel, packed_map)) = pack_global_small_budget(
+                    &direct,
+                    &score_map,
+                    &bodies,
+                    det,
+                    temporal_signals.as_ref(),
+                    &raw_query,
+                    cfg.max_tokens,
+                    cfg.max_related,
+                ) {
+                    for (k, v) in packed_map {
+                        render_bodies.insert(k, v);
                     }
+                    related = sel;
+                    used_global_small_pack = true;
                 }
             }
         }
 
-        let direct_ids: HashSet<String> = direct.iter().map(|e| e.id.clone()).collect();
-        let adj = build_bidirectional_graph(&live_by_id);
-        let direct_slice = &direct[..direct.len().min(cfg.max_related)];
-        let neighbors = expand_neighbors(
-            direct_slice, &adj, &live_by_id, &excluded, &direct_ids, cfg.hops, &order_pos,
-        );
-        related = apply_budget_and_cap(
-            &direct, &neighbors, &render_bodies, cfg.max_related, cfg.max_tokens, cfg.neighbor_reserve,
-        );
+        if !used_global_small_pack {
+            if cfg.passage_packing && cfg.max_tokens > 0 {
+                if let Some(ref det) = bm25_details {
+                    if !det.passage_scores_by_entry.is_empty() {
+                        let q_idf_map: Option<HashMap<String, f64>> = if !det.effective_q_set.is_empty() {
+                            Some(
+                                det.effective_q_set
+                                    .iter()
+                                    .map(|qt| {
+                                        let d = *det.df.get(qt).unwrap_or(&0) as f64;
+                                        let n = det.n_docs.max(1) as f64;
+                                        (qt.clone(), ((n - d + 0.5) / (d + 0.5) + 1.0).ln())
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                        let rank_by_id: HashMap<&str, usize> =
+                            direct.iter().enumerate().map(|(i, e)| (e.id.as_str(), i)).collect();
+                        let budget = cfg.max_tokens;
+                        let role_tgt = dialogue_role_target(&raw_query);
+                        let preserve_long = role_tgt == Some("assistant");
+                        let compact_asst = role_tgt == Some("user");
+                        for e in &pool {
+                            if let Some(p_sc) = det.passage_scores_by_entry.get(&e.id) {
+                                let rk = *rank_by_id.get(e.id.as_str()).unwrap_or(&99);
+                                let (max_p, tok_cap) = if rk < 2 {
+                                    let cap = if preserve_long {
+                                        (budget / 2).max(500).min(1400)
+                                    } else {
+                                        (budget / 4).max(280).min(650)
+                                    };
+                                    (4, cap)
+                                } else if rk < 5 {
+                                    (3, (budget / 6).max(200).min(480))
+                                } else {
+                                    (2, (budget / 10).max(140).min(320))
+                                };
+                                let packed = pack_focused_passages(
+                                    &bodies[&e.id],
+                                    p_sc,
+                                    max_p,
+                                    8,
+                                    4,
+                                    2,
+                                    tok_cap,
+                                    if det.effective_q_set.is_empty() { None } else { Some(&det.effective_q_set) },
+                                    q_idf_map.as_ref(),
+                                    preserve_long,
+                                    compact_asst,
+                                );
+                                render_bodies.insert(e.id.clone(), packed);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let direct_ids: HashSet<String> = direct.iter().map(|e| e.id.clone()).collect();
+            let adj = build_bidirectional_graph(&live_by_id);
+            let direct_slice = &direct[..direct.len().min(cfg.max_related)];
+            let neighbors = expand_neighbors(
+                direct_slice, &adj, &live_by_id, &excluded, &direct_ids, cfg.hops, &order_pos,
+            );
+            related = apply_budget_and_cap(
+                &direct, &neighbors, &render_bodies, cfg.max_related, cfg.max_tokens, cfg.neighbor_reserve,
+            );
+        }
 
         let top_live = scored.first().map(|(s, _)| *s).unwrap_or(0.0);
         let mut low_coverage = false;
