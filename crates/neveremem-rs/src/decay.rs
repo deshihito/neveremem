@@ -138,6 +138,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut distill: Vec<String> = Vec::new();
     let mut kept = 0usize;
     let mut archived_ids: HashSet<String> = HashSet::new();
+    let mut io_failed = false;
 
     for path in sorted_md_files(&entries_dir) {
         let text = fs::read_to_string(&path).unwrap_or_default();
@@ -235,13 +236,25 @@ pub fn run(args: &[String]) -> i32 {
         }
 
         if mv {
-            archived.push(fname.clone());
-            let id_s = fm_get_str(&fm, "id");
-            archived_ids.insert(if id_s.is_empty() { stem } else { id_s.to_string() });
+            let mut moved_ok = true;
             if !dry_run {
-                let _ = fs::create_dir_all(&archive_dir);
-                let dest = unique_archive_dest(&archive_dir, &fname, today);
-                let _ = fs::rename(&path, dest);
+                if let Err(e) = fs::create_dir_all(&archive_dir) {
+                    eprintln!("error: cannot create archive dir {}: {}", archive_dir.display(), e);
+                    moved_ok = false;
+                    io_failed = true;
+                } else {
+                    let dest = unique_archive_dest(&archive_dir, &fname, today);
+                    if let Err(e) = fs::rename(&path, &dest) {
+                        eprintln!("error: cannot archive {} -> {}: {}", path.display(), dest.display(), e);
+                        moved_ok = false;
+                        io_failed = true;
+                    }
+                }
+            }
+            if moved_ok {
+                archived.push(fname.clone());
+                let id_s = fm_get_str(&fm, "id");
+                archived_ids.insert(if id_s.is_empty() { stem } else { id_s.to_string() });
             }
         } else if new_salience != salience || new_depth != depth {
             let mut notes = Vec::new();
@@ -251,7 +264,7 @@ pub fn run(args: &[String]) -> i32 {
             if new_depth != depth {
                 notes.push(format!("depth {} -> {}", depth, new_depth));
             }
-            changed.push(format!("{}: {}", fname, notes.join(", ")));
+            let mut wrote_ok = true;
             if !dry_run {
                 fm.insert("salience".to_string(), FmValue::Str(new_salience.to_string()));
                 if new_depth != depth {
@@ -260,7 +273,14 @@ pub fn run(args: &[String]) -> i32 {
                 if let Some(nd) = new_decayed {
                     fm.insert("decayed".to_string(), FmValue::Str(nd));
                 }
-                let _ = fs::write(&path, dump_entry(&fm, &body));
+                if let Err(e) = fs::write(&path, dump_entry(&fm, &body)) {
+                    eprintln!("error: cannot update {}: {}", path.display(), e);
+                    wrote_ok = false;
+                    io_failed = true;
+                }
+            }
+            if wrote_ok {
+                changed.push(format!("{}: {}", fname, notes.join(", ")));
             }
         } else {
             kept += 1;
@@ -288,5 +308,5 @@ pub fn run(args: &[String]) -> i32 {
         kept,
         if dry_run { " (dry-run)" } else { "" }
     );
-    0
+    if io_failed { 1 } else { 0 }
 }
