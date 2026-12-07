@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -289,11 +289,447 @@ pub fn derive_keywords(
     kws.into_iter().take(max_keywords).collect()
 }
 
+struct AggFacet {
+    slug: &'static str,
+    keywords: &'static [&'static str],
+    stems: &'static [&'static str],
+}
+
+const AGG_FACETS: &[AggFacet] = &[
+    AggFacet {
+        slug: "identity",
+        keywords: &["identity", "lgbtq", "gender", "community", "background", "heritage"],
+        stems: &[
+            "transgend", "lgbtq", "gay", "lesbian", "queer", "nonbinari", "gender", "pride",
+            "trans", "support", "heritag", "hometown", "nation", "cultur", "relig",
+        ],
+    },
+    AggFacet {
+        slug: "career",
+        keywords: &["career", "education", "field", "study", "job", "work", "degree"],
+        stems: &[
+            "colleg", "univers", "degre", "major", "studi", "counsel", "psycholog", "mental",
+            "career", "graduat", "professor", "research", "scholar", "certif", "licens",
+            "intern", "mentor", "busi", "compani", "job", "work", "teach",
+        ],
+    },
+    AggFacet {
+        slug: "family",
+        keywords: &["family", "relationship", "status", "marriage", "children", "parents"],
+        stems: &[
+            "singl", "marri", "divorc", "partner", "boyfriend", "girlfriend", "husband", "wife",
+            "fianc", "spous", "wed", "engag", "parent", "famili", "kid", "child", "children",
+            "daughter", "son", "mom", "dad", "mother", "father", "sister", "brother", "adopt",
+        ],
+    },
+    AggFacet {
+        slug: "pets",
+        keywords: &["pets", "animals", "dog", "cat"],
+        stems: &["dog", "cat", "puppi", "kitten", "pet", "retriev", "vet", "shelter", "adopt"],
+    },
+    AggFacet {
+        slug: "hobbies",
+        keywords: &["hobbies", "art", "creative", "music", "crafts"],
+        stems: &[
+            "paint", "potteri", "art", "craft", "draw", "sketch", "music", "guitar", "piano",
+            "violin", "sing", "danc", "photographi", "camera", "cook", "bak", "garden", "sew",
+            "knit", "sculpt", "museum", "exhibit", "galler",
+        ],
+    },
+    AggFacet {
+        slug: "activities",
+        keywords: &["activities", "sports", "outdoors", "travel", "events"],
+        stems: &[
+            "camp", "swim", "run", "hik", "yoga", "cycl", "bik", "kayak", "climb", "ski", "surf",
+            "marathon", "race", "beach", "park", "lake", "travel", "trip", "vacat", "concert",
+            "festiv", "parad", "volunt", "chariti", "workshop", "confer", "gym", "workout",
+        ],
+    },
+    AggFacet {
+        slug: "wellbeing",
+        keywords: &["wellbeing", "self-care", "destress", "relax", "health", "therapy"],
+        stems: &[
+            "relax", "unwind", "self", "destress", "stress", "therapi", "medit", "health",
+            "doctor", "hospit", "surgeri", "injuri", "diet", "journal",
+        ],
+    },
+    AggFacet {
+        slug: "books_media",
+        keywords: &["books", "reading", "movies", "media", "shows"],
+        stems: &[
+            "book", "novel", "read", "author", "movi", "film", "show", "seri", "podcast",
+            "song", "album", "band", "game", "documentari",
+        ],
+    },
+];
+
+fn split_speaker_prefix_distill(line: &str) -> Option<(&str, &str)> {
+    let idx = line.find(':')?;
+    if idx == 0 || idx > 40 {
+        return None;
+    }
+    let head = line[..idx].trim();
+    if head.is_empty() || head.starts_with('[') || head.starts_with('#') || head.contains('/') {
+        return None;
+    }
+    if head.split_whitespace().count() > 3 {
+        return None;
+    }
+    if !head.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' || c == '.') {
+        return None;
+    }
+    Some((head, line[idx + 1..].trim()))
+}
+
+fn slugify_ascii(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn trim_conversational_lead(clause: &str) -> String {
+    static LEAD_RE: OnceLock<Regex> = OnceLock::new();
+    let re = LEAD_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:(?:oh|ah|hey|hi|hello|wow|haha|hehe|lol|yeah|yes|yep|yup|well|honestly|actually|totally|definitely|awesome|nice|cool|great|thanks|thank you|for sure|of course|by the way|you know|i mean)[,!.\s]+)+",
+        )
+        .unwrap()
+    });
+    let stripped = re.replace(clause.trim(), "").trim().to_string();
+    if stripped.len() >= 10 {
+        stripped
+    } else {
+        clause.trim().to_string()
+    }
+}
+
+fn is_self_fact_clause(clause: &str) -> bool {
+    let low = clause.to_ascii_lowercase();
+    // Reject reactions directed at the other speaker
+    const REACTION_PREFIXES: &[&str] = &[
+        "sounds ", "that sounds ", "glad you", "happy for you", "proud of you", "good for you",
+        "so happy for", "congrats", "congratulations", "hope you", "wish you", "you must be",
+        "you should ", "you look ", "your ", "that's so ", "that is so ", "what a ",
+    ];
+    if REACTION_PREFIXES.iter().any(|p| low.starts_with(p)) {
+        return false;
+    }
+    // Require first-person subject/possessive (or non-ASCII/CJK declarative fact)
+    if clause.chars().any(|c| !c.is_ascii()) {
+        return true;
+    }
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_first_person = words.iter().any(|w| {
+        matches!(
+            *w,
+            "i" | "i'm" | "i've" | "i'd" | "i'll" | "my" | "mine" | "we" | "we're" | "we've"
+                | "we'd" | "we'll" | "our" | "ours"
+        )
+    });
+    if !has_first_person {
+        return false;
+    }
+    // Reject pure second-person compliments that merely start with "I'm glad you..." / "I love your..."
+    if low.starts_with("i'm glad you")
+        || low.starts_with("i am glad you")
+        || low.starts_with("i'm so glad")
+        || low.starts_with("i'm happy for you")
+        || low.starts_with("i'm proud of you")
+        || low.starts_with("i hope you")
+        || low.starts_with("i bet you")
+        || low.starts_with("i love your")
+    {
+        return false;
+    }
+    true
+}
+
+/// Split a speaker utterance into atomic declarative clauses, dropping pure questions
+/// and conversational filler while preserving numbers, dates, proper nouns, negation, and CJK.
+pub fn split_fact_clauses(utterance: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = utterance.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        cur.push(ch);
+        let is_end = matches!(ch, '.' | '!' | '?' | '。' | '！' | '？');
+        if is_end {
+            let next_ok = idx + 1 >= chars.len() || chars[idx + 1].is_whitespace() || !chars[idx + 1].is_ascii_alphanumeric();
+            if next_ok {
+                let piece = cur.trim().to_string();
+                cur.clear();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+            }
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+
+    let mut facts = Vec::new();
+    for raw in out {
+        if raw.ends_with('?') || raw.ends_with('？') {
+            continue;
+        }
+        let cleaned = trim_conversational_lead(&raw);
+        let word_cnt = cleaned.split_whitespace().count();
+        let has_non_ascii = cleaned.chars().any(|c| !c.is_ascii());
+        if (!has_non_ascii && word_cnt < 4) || is_pure_phatic_line(&cleaned) {
+            continue;
+        }
+        // Keep clauses concise (max ~24 words) without cutting mid-word
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+        let final_clause = if words.len() > 24 {
+            words[..24].join(" ")
+        } else {
+            cleaned
+        };
+        facts.push(final_clause);
+    }
+    facts
+}
+
+fn stem_set_for_dedup(text: &str) -> HashSet<String> {
+    tokenize(text)
+        .into_iter()
+        .map(|t| stem_en(&t))
+        .filter(|s| s.len() >= 2)
+        .collect()
+}
+
+fn jaccard_overlap(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let uni = a.union(b).count() as f64;
+    if uni == 0.0 { 0.0 } else { inter / uni }
+}
+
+#[derive(Clone)]
+struct AggItem {
+    date: String,
+    source_id: String,
+    speaker: String,
+    clause: String,
+    stems: HashSet<String>,
+}
+
+struct AggStats {
+    cards_written: usize,
+    facts_total: usize,
+    facts_merged: usize,
+}
+
+fn synthesize_aggregate_cards(
+    entries_dir: &Path,
+    episodes: &[(String, String, String)], // (id, event_date, distilled_body)
+    corpus_df: &HashMap<String, usize>,
+    corpus_n: usize,
+    max_keywords: usize,
+    dry_run: bool,
+) -> Result<AggStats, String> {
+    // Group atomic clauses by (speaker_slug, facet_slug)
+    let mut buckets: BTreeMap<(String, &'static str), Vec<AggItem>> = BTreeMap::new();
+    let mut speaker_display: HashMap<String, String> = HashMap::new();
+
+    for (eid, edate, body) in episodes {
+        for (li, raw_line) in body.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || (li == 0 && (trimmed.starts_with('[') || trimmed.starts_with('#'))) {
+                continue;
+            }
+            let (spk, utt) = match split_speaker_prefix_distill(trimmed) {
+                Some(p) => p,
+                None => continue,
+            };
+            let spk_slug = slugify_ascii(spk);
+            if spk_slug.is_empty() {
+                continue;
+            }
+            speaker_display
+                .entry(spk_slug.clone())
+                .or_insert_with(|| spk.to_string());
+
+            for clause in split_fact_clauses(utt) {
+                if !is_self_fact_clause(&clause) {
+                    continue;
+                }
+                let stems = stem_set_for_dedup(&clause);
+                if stems.is_empty() {
+                    continue;
+                }
+                for facet in AGG_FACETS {
+                    if facet.stems.iter().any(|fs| stems.contains(*fs)) {
+                        buckets
+                            .entry((spk_slug.clone(), facet.slug))
+                            .or_default()
+                            .push(AggItem {
+                                date: edate.clone(),
+                                source_id: eid.clone(),
+                                speaker: spk.to_string(),
+                                clause: clause.clone(),
+                                stems: stems.clone(),
+                            });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut stats = AggStats {
+        cards_written: 0,
+        facts_total: 0,
+        facts_merged: 0,
+    };
+
+    for ((spk_slug, facet_slug), mut items) in buckets {
+        // Require facts from at least 2 distinct source episodes so single-session facts aren't duplicated
+        let distinct_sources: HashSet<&str> = items.iter().map(|it| it.source_id.as_str()).collect();
+        if distinct_sources.len() < 2 {
+            continue;
+        }
+        // Sort chronologically by event_date then source_id
+        items.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.source_id.cmp(&b.source_id)));
+
+        // Deduplicate near-identical clauses across sessions (keep latest / richer, preserve all provenance IDs)
+        let mut all_source_ids: BTreeSet<String> = BTreeSet::new();
+        let mut deduped: Vec<AggItem> = Vec::new();
+        for it in items {
+            all_source_ids.insert(it.source_id.clone());
+            if let Some(pos) = deduped
+                .iter()
+                .position(|ex| jaccard_overlap(&ex.stems, &it.stems) >= 0.65)
+            {
+                stats.facts_merged += 1;
+                if it.date >= deduped[pos].date && it.clause.len() >= deduped[pos].clause.len() {
+                    deduped[pos] = it;
+                }
+            } else {
+                deduped.push(it);
+            }
+        }
+        if deduped.len() < 2 {
+            continue;
+        }
+        // Cap per-card lines to keep cards compact and strictly focused (max 16 distinct facts)
+        if deduped.len() > 16 {
+            deduped.truncate(16);
+        }
+
+        let card_id = format!("agg-{}-{}", spk_slug, facet_slug);
+        let card_path = entries_dir.join(format!("{}.md", card_id));
+
+        // Respect locked: true on existing card
+        if card_path.exists() {
+            if let Ok(existing_raw) = fs::read_to_string(&card_path) {
+                let (existing_fm, _) = parse_entry(&existing_raw);
+                if fm_is_true(&existing_fm, "locked") {
+                    continue;
+                }
+            }
+        }
+
+        let spk_name = speaker_display
+            .get(&spk_slug)
+            .cloned()
+            .unwrap_or_else(|| spk_slug.clone());
+        let latest_date = deduped
+            .iter()
+            .map(|it| it.date.as_str())
+            .filter(|d| !d.is_empty())
+            .max()
+            .unwrap_or("2026-01-01")
+            .to_string();
+
+        let mut body_lines = vec![format!("[{} — {}]", spk_name, facet_slug)];
+        let related_set: BTreeSet<String> = all_source_ids;
+        for it in &deduped {
+            if it.date.is_empty() {
+                body_lines.push(format!("{}: {}", it.speaker, it.clause));
+            } else {
+                body_lines.push(format!("[{}] {}: {}", it.date, it.speaker, it.clause));
+            }
+        }
+        let card_body = body_lines.join("\n");
+
+        // Build strictly facet-scoped keywords (no cross-facet bleed!) + top high-IDF entities
+        let facet_def = AGG_FACETS.iter().find(|f| f.slug == facet_slug).unwrap();
+        let mut kw_set: BTreeSet<String> = BTreeSet::new();
+        kw_set.insert(spk_slug.clone());
+        for &kw in facet_def.keywords {
+            kw_set.insert(kw.to_string());
+        }
+        let mut scored_ents: Vec<(f64, String)> = extract_entities(&card_body)
+            .into_iter()
+            .filter(|e| e.len() >= 3 && !kw_set.contains(e))
+            .map(|e| {
+                let df = *corpus_df.get(&e).unwrap_or(&0) as f64;
+                let idf = ((corpus_n as f64 - df + 0.5) / (df + 0.5) + 1.0).ln();
+                (idf, e)
+            })
+            .collect();
+        scored_ents.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (_, e) in scored_ents.into_iter().take(6) {
+            if kw_set.len() >= max_keywords {
+                break;
+            }
+            kw_set.insert(e);
+        }
+        let kws: Vec<String> = kw_set.into_iter().take(max_keywords).collect();
+
+        let mut fm: BTreeMap<String, FmValue> = BTreeMap::new();
+        fm.insert("id".to_string(), FmValue::Str(card_id));
+        fm.insert("type".to_string(), FmValue::Str("fact".to_string()));
+        fm.insert("subject".to_string(), FmValue::Str(spk_slug));
+        fm.insert("updated".to_string(), FmValue::Str(latest_date));
+        fm.insert("salience".to_string(), FmValue::Str("3".to_string()));
+        fm.insert("status".to_string(), FmValue::Str("active".to_string()));
+        fm.insert("depth".to_string(), FmValue::Str("settled".to_string()));
+        fm.insert("keywords".to_string(), FmValue::List(kws));
+        fm.insert(
+            "related".to_string(),
+            FmValue::List(related_set.into_iter().collect()),
+        );
+
+        let rendered = dump_entry(&fm, &card_body);
+        stats.cards_written += 1;
+        stats.facts_total += deduped.len();
+
+        if !dry_run {
+            fs::write(&card_path, rendered)
+                .map_err(|e| format!("failed writing {}: {}", card_path.display(), e))?;
+        }
+    }
+
+    Ok(stats)
+}
+
 pub fn run(args: &[String]) -> i32 {
     let mut repo: Option<String> = None;
     let mut dry_run = false;
     let mut as_json = false;
     let mut include_all = false;
+    let mut aggregate = false;
     let mut max_keywords: usize = 24;
 
     let mut i = 0;
@@ -302,6 +738,7 @@ pub fn run(args: &[String]) -> i32 {
             "--dry-run" => dry_run = true,
             "--json" => as_json = true,
             "--all" => include_all = true,
+            "--aggregate" => aggregate = true,
             "--max-keywords" => {
                 i += 1;
                 if i >= args.len() {
@@ -318,7 +755,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: neveremem distill <memory-repo> [--all] [--max-keywords 24] [--dry-run] [--json]"
+                    "usage: neveremem distill <memory-repo> [--all] [--aggregate] [--max-keywords 24] [--dry-run] [--json]"
                 );
                 return 0;
             }
@@ -371,13 +808,19 @@ pub fn run(args: &[String]) -> i32 {
     let mut chars_after_total = 0usize;
     let mut added_dates = 0usize;
     let mut added_keywords_total = 0usize;
+    let mut agg_episodes: Vec<(String, String, String)> = Vec::new();
 
     for (path, raw, mut fm, body) in parsed {
         let status = fm_get_str(&fm, "status");
         if (!status.is_empty() && status != "active") || fm_is_true(&fm, "locked") {
             continue;
         }
-        let etype = fm_get_str(&fm, "type");
+        let etype = fm_get_str(&fm, "type").to_string();
+        let eid = fm_get_str(&fm, "id").to_string();
+        // Skip previously generated aggregate cards during episode pass
+        if eid.starts_with("agg-") {
+            continue;
+        }
         if !include_all && etype != "episode" {
             continue;
         }
@@ -395,6 +838,10 @@ pub fn run(args: &[String]) -> i32 {
                     date_added = true;
                 }
             }
+        }
+        let edate = fm_get_str(&fm, "event_date").to_string();
+        if aggregate && etype == "episode" && !eid.is_empty() {
+            agg_episodes.push((eid, edate, new_body.clone()));
         }
 
         // Populate/merge facet + entity keywords
@@ -421,7 +868,29 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    if !dry_run && updated_count > 0 {
+    let mut agg_stats = AggStats {
+        cards_written: 0,
+        facts_total: 0,
+        facts_merged: 0,
+    };
+    if aggregate && !agg_episodes.is_empty() {
+        match synthesize_aggregate_cards(
+            &entries_dir,
+            &agg_episodes,
+            &corpus_df,
+            corpus_n,
+            max_keywords,
+            dry_run,
+        ) {
+            Ok(st) => agg_stats = st,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return 1;
+            }
+        }
+    }
+
+    if !dry_run && (updated_count > 0 || agg_stats.cards_written > 0) {
         let rc = build_index::run(&[repo_str.clone(), "--quiet".to_string()]);
         if rc != 0 {
             return rc;
@@ -435,13 +904,24 @@ pub fn run(args: &[String]) -> i32 {
             "added_keywords": added_keywords_total,
             "chars_before": chars_before_total,
             "chars_after": chars_after_total,
+            "agg_cards": agg_stats.cards_written,
+            "agg_facts": agg_stats.facts_total,
+            "agg_merged": agg_stats.facts_merged,
             "dry_run": dry_run,
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else {
         println!(
-            "distilled={} added_dates={} added_keywords={} chars={}->{} dry_run={}",
-            updated_count, added_dates, added_keywords_total, chars_before_total, chars_after_total, dry_run
+            "distilled={} added_dates={} added_keywords={} agg_cards={} agg_facts={} agg_merged={} chars={}->{} dry_run={}",
+            updated_count,
+            added_dates,
+            added_keywords_total,
+            agg_stats.cards_written,
+            agg_stats.facts_total,
+            agg_stats.facts_merged,
+            chars_before_total,
+            chars_after_total,
+            dry_run
         );
     }
     0
@@ -473,5 +953,23 @@ mod tests {
         assert!(out.contains("never eat peanuts"));
         assert!(out.contains("[img:frisbee]"));
         assert!(out.contains("東京"));
+    }
+
+    #[test]
+    fn split_fact_clauses_drops_questions_and_keeps_negation_numbers_cjk() {
+        let clauses = split_fact_clauses(
+            "Haha, I never drink coffee! Do you like tea? I take 2 pottery classes in 東京.",
+        );
+        assert_eq!(clauses.len(), 2);
+        assert!(clauses[0].contains("never drink coffee"));
+        assert!(clauses[1].contains("2 pottery classes") && clauses[1].contains("東京"));
+    }
+
+    #[test]
+    fn is_self_fact_clause_filters_reactions_and_keeps_first_person_facts() {
+        assert!(!is_self_fact_clause("That charity race sounds great, Mel!"));
+        assert!(!is_self_fact_clause("I'm glad you had fun at the concert."));
+        assert!(is_self_fact_clause("I went camping by the lake last weekend."));
+        assert!(is_self_fact_clause("My golden retriever Mochi loves swimming."));
     }
 }

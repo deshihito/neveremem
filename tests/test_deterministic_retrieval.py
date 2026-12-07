@@ -691,6 +691,115 @@ def test_distill_extracts_dates_keywords_compacts_bloat_and_respects_locked(tmp_
     assert r_val.returncode == 0, r_val.stdout + r_val.stderr
 
 
+def test_distill_aggregate_synthesizes_deduplicated_topic_cards_and_respects_locked(tmp_path):
+    """neveremem distill --aggregate creates chronological deduplicated fact cards,
+    preserves provenance links, respects locked cards, and passes validate."""
+    repo = tmp_path / "mem"
+    _write_entry(
+        repo,
+        "ep-s1",
+        etype="episode",
+        subject="shared",
+        updated="2023-05-08",
+        body=(
+            "[Session 1: 8 May, 2023]\n"
+            "Alice: I went camping by the lake last weekend. I also swam at the beach. Do you like camping?\n"
+            "Bob: That sounds great, Alice!"
+        ),
+    )
+    _write_entry(
+        repo,
+        "ep-s2",
+        etype="episode",
+        subject="shared",
+        updated="2023-06-19",
+        body=(
+            "[Session 2: 19 June, 2023]\n"
+            "Alice: I went camping by the lake last weekend.\n"
+            "Alice: I also ran a charity marathon with 2 friends in Portland."
+        ),
+    )
+    # Pre-existing locked aggregate card must not be overwritten
+    (repo / "entries" / "agg-alice-hobbies.md").write_text(
+        "---\nid: agg-alice-hobbies\ntype: fact\nsubject: alice\nupdated: 2023-05-01\n"
+        "salience: 4\nstatus: active\nlocked: true\nrelated: []\n---\n\n"
+        "Locked hobbies note that stays intact and passes validation cleanly.\n",
+        encoding="utf-8",
+    )
+
+    bin_path = _bin()
+    r = subprocess.run(
+        [bin_path, "distill", str(repo), "--aggregate", "--json"],
+        capture_output=True, text=True, check=True,
+    )
+    stats = json.loads(r.stdout)
+    assert stats["agg_cards"] >= 1
+    assert stats["agg_merged"] >= 1
+
+    card_path = repo / "entries" / "agg-alice-activities.md"
+    assert card_path.exists()
+    card = card_path.read_text(encoding="utf-8")
+    assert "type: fact" in card
+    assert "ep-s1" in card and "ep-s2" in card
+    assert "[2023-05-08]" in card and "[2023-06-19]" in card
+    assert "charity marathon" in card
+    assert "Do you like camping?" not in card
+    assert "That sounds great" not in card
+    # Duplicate camping clause should appear only once
+    assert card.count("camping by the lake") == 1
+
+    # Locked card remained untouched
+    assert "Locked hobbies note" in (repo / "entries" / "agg-alice-hobbies.md").read_text()
+
+    r_val = run_script("validate.py", repo)
+    assert r_val.returncode == 0, r_val.stdout + r_val.stderr
+
+
+def test_inject_typo_fallback_and_compact_fact_preserved(tmp_path):
+    """Edit-distance-1 typo fallback recovers misspelled query terms, and compact fact
+    entries are preserved without destructive double-compression under 500-token budget."""
+    repo = tmp_path / "mem"
+    for i in range(6):
+        filler = "\n".join(
+            f"User: Ordinary conversation line {j} about weather and daily schedule in session {i}."
+            for j in range(18)
+        )
+        _write_entry(
+            repo,
+            f"ep-{i}",
+            etype="episode",
+            subject="shared",
+            updated=f"2023-05-0{i+1}",
+            body=f"[Session {i+1}: {i+1} May, 2023]\n" + filler,
+        )
+    _write_entry(
+        repo,
+        "fact-edu",
+        etype="fact",
+        subject="caroline",
+        updated="2023-06-01",
+        salience=4,
+        related=["ep-0"],
+        extra={"keywords": "[caroline, education, counseling, career]"},
+        body=(
+            "[Caroline — career]\n"
+            "[2023-05-08] Caroline is continuing her education in psychology and counseling.\n"
+            "[2023-05-12] Caroline plans to earn a degree to support LGBTQ youth."
+        ),
+    )
+    run_script("build_index.py", repo)
+
+    r = run_script(
+        "inject.py", repo,
+        "--profile", "agent",
+        "--query", "What educaton is Caroline pursuing?",
+        "--max-tokens", "500",
+    )
+    assert r.returncode == 0, r.stderr
+    assert "psychology" in r.stdout and "counseling" in r.stdout
+
+
+
 
 
 
