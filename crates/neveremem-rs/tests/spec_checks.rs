@@ -1,5 +1,7 @@
-use neveremem_rs::frontmatter::{dump_entry, fm_get_str, parse_entry};
-use neveremem_rs::text_search::{dialogue_role_target, estimate_tokens, tokenize};
+use neveremem_rs::frontmatter::{dump_entry, fm_get_str, parse_entry, parse_unicode_int, FmValue, Frontmatter};
+use neveremem_rs::text_search::{
+    dialogue_role_target, estimate_tokens, extract_temporal_signals, normalize, temporal_match_boost, tokenize,
+};
 use neveremem_rs::util::{sha256_hex, SimpleDate};
 
 #[test]
@@ -42,4 +44,16 @@ fn date_arithmetic_and_sha256() {
         "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
     );
     assert!(estimate_tokens("hello world") >= 2);
+}
+
+#[test]
+fn unicode_casefold_fullwidth_int_and_safe_temporal_slicing() {
+    assert_eq!(normalize("Straße"), normalize("STRASSE"));
+    assert_eq!(parse_unicode_int("７"), Some(7));
+    assert_eq!(parse_unicode_int(" 14 "), Some(14));
+    // Must not panic on non-ASCII event_date bytes
+    let mut fm = Frontmatter::new();
+    fm.insert("event_date".to_string(), FmValue::Str("2026-０４".to_string()));
+    let sigs = extract_temporal_signals("April 2026");
+    let _ = temporal_match_boost(&fm, "April 2026", &sigs);
 }
