@@ -905,6 +905,12 @@ def write_neveremem_repos(
                     shutil.rmtree(repo)
                 if src_ep is not None and src_ep.exists():
                     shutil.copytree(src_ep, repo)
+            else:
+                # In-place update: remove stale fact cards while preserving existing episodes
+                entries_dir = repo / "entries"
+                if entries_dir.exists():
+                    for old_fact in entries_dir.glob("facts-s*.md"):
+                        old_fact.unlink()
             write_fact_entries(repo, prefix="facts-s", etype="fact", salience=4, link_ep=True)
             if neveremem_bin:
                 subprocess.run([neveremem_bin, "distill", str(repo), "--all", "--json"], capture_output=True, text=True, check=True)
