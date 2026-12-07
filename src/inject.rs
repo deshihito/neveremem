@@ -1424,8 +1424,19 @@ fn load_query_vec(query_vec_arg: Option<&str>, embed_cmd: Option<&str>, raw_quer
     None
 }
 
+fn body_lines_fingerprint(body: &str) -> String {
+    let norm = body
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    crate::util::sha256_hex(norm.as_bytes())[..16].to_string()
+}
+
 fn load_hybrid_context(
     root: &Path,
+    bodies: &HashMap<String, String>,
     query_vec_arg: Option<&str>,
     embed_cmd: Option<&str>,
     raw_query: &str,
@@ -1440,9 +1451,31 @@ fn load_hybrid_context(
     let val: Value = serde_json::from_str(&raw).ok()?;
     let q_dim = qv.len();
 
+    // Detect stale vectors when entry bodies were edited after vector generation
+    let mut stale_entries: HashSet<String> = HashSet::new();
+    if let Some(hashes) = val.get("hashes").and_then(|v| v.as_object()) {
+        for (eid, hv) in hashes {
+            let Some(expected) = hv.as_str() else { continue };
+            match bodies.get(eid) {
+                Some(b) => {
+                    let actual = body_lines_fingerprint(b);
+                    if !actual.starts_with(expected) && !expected.starts_with(&actual) {
+                        stale_entries.insert(eid.clone());
+                    }
+                }
+                None => {
+                    stale_entries.insert(eid.clone());
+                }
+            }
+        }
+    }
+
     let mut entries = HashMap::new();
     if let Some(obj) = val.get("entries").and_then(|v| v.as_object()) {
         for (k, vv) in obj {
+            if stale_entries.contains(k) {
+                continue;
+            }
             if let Some(vec) = parse_f32_vec(vv) {
                 if vec.len() == q_dim {
                     entries.insert(k.clone(), vec);
@@ -1453,6 +1486,11 @@ fn load_hybrid_context(
     let mut lines = HashMap::new();
     if let Some(obj) = val.get("lines").and_then(|v| v.as_object()) {
         for (k, vv) in obj {
+            if let Some((eid, _)) = k.rsplit_once('#') {
+                if stale_entries.contains(eid) {
+                    continue;
+                }
+            }
             if let Some(vec) = parse_f32_vec(vv) {
                 if vec.len() == q_dim {
                     lines.insert(k.clone(), vec);
@@ -2916,6 +2954,7 @@ pub fn run(args: &[String]) -> i32 {
         let hybrid_ctx = if hybrid_enabled {
             load_hybrid_context(
                 root,
+                &bodies,
                 query_vec_arg.as_deref(),
                 embed_cmd_arg.as_deref(),
                 &raw_query,

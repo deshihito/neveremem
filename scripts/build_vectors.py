@@ -12,6 +12,7 @@ Usage:
     echo "What is Caroline's identity?" | python3 scripts/build_vectors.py --embed-query
 """
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -73,6 +74,7 @@ def build_repo_vectors(repo: Path, model_name: str, cache_dir: str | None, quiet
 
     entry_ids: list[str] = []
     entry_texts: list[str] = []
+    entry_hashes: dict[str, str] = {}
     line_keys: list[str] = []
     line_texts: list[str] = []
 
@@ -86,6 +88,8 @@ def build_repo_vectors(repo: Path, model_name: str, cache_dir: str | None, quiet
         non_empty = [ln.strip() for ln in body.splitlines() if ln.strip()]
         if not non_empty:
             continue
+        # Fingerprint normalized non-empty lines so stale vectors are ignored after entry edits
+        entry_hashes[eid] = hashlib.sha256("\n".join(non_empty).encode("utf-8")).hexdigest()[:16]
         # Contextualized entry text (header + keywords + truncated body)
         kws = fm.get("keywords", "")
         entry_summary = f"{eid} {kws} " + " ".join(non_empty)
@@ -115,6 +119,7 @@ def build_repo_vectors(repo: Path, model_name: str, cache_dir: str | None, quiet
     out = {
         "model": model_name,
         "dim": dim,
+        "hashes": entry_hashes,
         "entries": entry_map,
         "lines": line_map,
     }
