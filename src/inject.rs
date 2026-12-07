@@ -1428,15 +1428,21 @@ fn truncate_to_token_budget(text: &str, max_tokens: usize) -> String {
     if max_tokens == 0 || estimate_tokens(text) <= max_tokens {
         return text.to_string();
     }
-    // estimate_tokens uses ceil(chars / 4) (or len/4), keep <= max_tokens * 4 - 4 chars safely
-    let max_chars = max_tokens.saturating_mul(4).saturating_sub(4).max(1);
-    let mut end_byte = text.len();
-    for (ci, (bi, _)) in text.char_indices().enumerate() {
-        if ci >= max_chars {
-            end_byte = bi;
-            break;
+    // Binary search exact UTF-8 char boundary using estimate_tokens (handles ASCII and CJK accurately)
+    let char_offsets: Vec<usize> = text.char_indices().map(|(bi, _)| bi).collect();
+    let mut lo = 0usize;
+    let mut hi = char_offsets.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let end_byte = if mid == char_offsets.len() { text.len() } else { char_offsets[mid] };
+        let cand = format!("{}...", text[..end_byte].trim_end());
+        if estimate_tokens(&cand) <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
+    let end_byte = if lo == char_offsets.len() { text.len() } else { char_offsets[lo] };
     let slice = &text[..end_byte];
     let trimmed = match slice.rfind(char::is_whitespace) {
         Some(pos) if pos > slice.len() / 2 => slice[..pos].trim_end(),
@@ -2992,6 +2998,7 @@ pub fn run(args: &[String]) -> i32 {
         };
         if let Some(ref hctx) = hybrid_ctx {
             if let Some(ref allowed) = match_all_allowed {
+                score_map.retain(|k, _| allowed.contains(k));
                 let filtered_pool: Vec<EntryMeta> = pool
                     .iter()
                     .filter(|e| allowed.contains(&e.id))
@@ -3149,12 +3156,11 @@ pub fn run(args: &[String]) -> i32 {
             }
 
             if hybrid_ctx.is_some() && cfg.max_tokens > 0 {
-                // Ensure dense-only long single-paragraph matches cannot exceed --max-tokens
-                let cap_tok = cfg.max_tokens.saturating_sub(24).max(1);
+                // Only trim dense-only entries that actually exceed --max-tokens (never trim in-budget entries)
                 for e in direct.iter().take(cfg.max_related) {
                     if let Some(b) = render_bodies.get(&e.id) {
-                        if estimate_tokens(b) > cap_tok {
-                            let clipped = truncate_to_token_budget(b, cap_tok);
+                        if estimate_tokens(b) > cfg.max_tokens {
+                            let clipped = truncate_to_token_budget(b, cfg.max_tokens);
                             render_bodies.insert(e.id.clone(), clipped);
                         }
                     }
