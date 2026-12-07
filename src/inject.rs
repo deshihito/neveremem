@@ -936,7 +936,12 @@ fn apply_budget_and_cap(
 
     let mut selected: Vec<EntryMeta> = Vec::new();
     let mut used = 0usize;
+    let mut seen_bodies: HashSet<String> = HashSet::new();
     for e in ordered {
+        // Never pay budget twice for the same evidence body.
+        if !seen_bodies.insert(body_lines_fingerprint(&bodies[&e.id])) {
+            continue;
+        }
         let tok = estimate_tokens(&bodies[&e.id]);
         if !selected.is_empty() && used + tok > max_tokens {
             continue;
@@ -1613,6 +1618,238 @@ fn apply_entry_hybrid_rrf(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stage 3 read-side: duplicate-evidence suppression + entity 2-hop expansion
+// ---------------------------------------------------------------------------
+
+/// Quoted spans in a line. Atomic fact lines carry their source turn's
+/// answer-bearing span as a `"verbatim"` quote, so a quote is the closest
+/// thing to a source-turn id available at line level.
+fn extract_verbatim_spans(line: &str) -> Vec<String> {
+    let mut spans = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find('"') {
+        let after = &rest[open + 1..];
+        match after.find('"') {
+            Some(close) => {
+                let span = after[..close].trim();
+                if !span.is_empty() {
+                    spans.push(span.to_string());
+                }
+                rest = &after[close + 1..];
+            }
+            None => break,
+        }
+    }
+    spans
+}
+
+fn stem_set_of(text: &str) -> HashSet<String> {
+    tokenize(text).into_iter().map(|t| stem_en(&t)).collect()
+}
+
+/// A line already chosen by the greedy packer, kept for duplicate checks.
+#[derive(Debug, Clone)]
+struct PickedLine {
+    is_fact_card: bool,
+    stems: HashSet<String>,
+    verbatim_stems: Vec<HashSet<String>>,
+}
+
+fn containment_ratio(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    let min_len = a.len().min(b.len()).max(1);
+    (a.intersection(b).count() as f64) / (min_len as f64)
+}
+
+/// True when `cand` repeats evidence already covered by a picked line:
+/// - verbatim rule: a quoted span (>= 4 stems) of either line is >= 90%
+///   contained in the other line's stems — a fact line and its source
+///   episode line share a source turn even when the paraphrase around the
+///   quote dilutes the overall line overlap below the cross-type rule;
+/// - cross-type rule (fact card vs episode line): stem containment >= 0.72;
+/// - same-type rule: stem containment >= 0.90 with comparable lengths
+///   (near-identical lines only, so a distinct evidence turn is never
+///   dropped for merely being contained in a longer one).
+fn is_duplicate_line(
+    cand_stems: &HashSet<String>,
+    cand_verbatim: &[HashSet<String>],
+    cand_is_fact: bool,
+    picked: &[PickedLine],
+) -> bool {
+    for p in picked {
+        for v in cand_verbatim {
+            if v.len() >= 4
+                && (v.intersection(&p.stems).count() as f64) / (v.len() as f64) >= 0.90
+            {
+                return true;
+            }
+        }
+        for v in &p.verbatim_stems {
+            if v.len() >= 4
+                && !cand_stems.is_empty()
+                && (v.intersection(cand_stems).count() as f64) / (v.len() as f64) >= 0.90
+            {
+                return true;
+            }
+        }
+        if cand_stems.len() >= 4 && p.stems.len() >= 4 {
+            let containment = containment_ratio(cand_stems, &p.stems);
+            if cand_is_fact != p.is_fact_card {
+                if containment >= 0.72 {
+                    return true;
+                }
+            } else {
+                let len_ratio = (cand_stems.len().min(p.stems.len()) as f64)
+                    / (cand_stems.len().max(p.stems.len()) as f64);
+                if containment >= 0.90 && len_ratio >= 0.6 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub const EXPAND2_SEEDS: usize = 8;
+pub const EXPAND2_DISCOUNT: f64 = 0.85;
+pub const EXPAND2_MAX_ADD: usize = 16;
+
+/// Deterministic 2-hop entity expansion (opt-in `--expand2`). Builds an
+/// in-memory inverted index (entity -> unscored pool entries) from the
+/// entities of the top-ranked first-pass entries, scores the matched
+/// entries with BM25 over the seed entity tokens, and returns them
+/// discounted (x0.85) and capped below the weakest seed score, so they join
+/// the candidate pool without ever outranking a first-pass hit. Zero LLM;
+/// identical inputs give identical output (ties broken by index order).
+fn entity_expansion_candidates(
+    pool: &[EntryMeta],
+    bodies: &HashMap<String, String>,
+    scored: &[(f64, EntryMeta)],
+    order_pos: &HashMap<String, usize>,
+    depth_mode: &str,
+    settled_factor: f64,
+) -> Vec<(f64, EntryMeta)> {
+    if scored.is_empty() {
+        return Vec::new();
+    }
+    let n_seeds = scored.len().min(EXPAND2_SEEDS);
+    let seed_min = scored[n_seeds - 1].0;
+    if seed_min <= 0.0 {
+        return Vec::new();
+    }
+    // Entities are read from body text only: session headers carry dates,
+    // and a shared month name would otherwise bridge every entry.
+    let entity_text = |body: &str| -> String {
+        body.lines()
+            .filter(|l| {
+                let t = l.trim();
+                !(t.starts_with('[') || t.starts_with('#'))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut seed_entities: HashSet<String> = HashSet::new();
+    for (_, e) in &scored[..n_seeds] {
+        for ent in extract_entities(&entity_text(&bodies[&e.id])) {
+            if ent.chars().count() >= 3 {
+                seed_entities.insert(ent);
+            }
+        }
+    }
+    if seed_entities.is_empty() {
+        return Vec::new();
+    }
+    let scored_ids: HashSet<&str> = scored.iter().map(|(_, e)| e.id.as_str()).collect();
+
+    // Inverted entity index over the whole pool; entities hitting more
+    // than ~35% of the pool (speaker names, common places) are too common
+    // to bridge on and are dropped, mirroring the PRF/PPR df cutoffs.
+    let df_cap = (((pool.len() as f64) * 0.35).ceil() as usize).max(3);
+    let mut entity_df: HashMap<String, usize> = HashMap::new();
+    let mut pool_entities: HashMap<String, HashSet<String>> = HashMap::new();
+    for e in pool {
+        let ents: HashSet<String> = extract_entities(&entity_text(&bodies[&e.id]))
+            .into_iter()
+            .filter(|ent| ent.chars().count() >= 3)
+            .collect();
+        for ent in &ents {
+            *entity_df.entry(ent.clone()).or_insert(0) += 1;
+        }
+        pool_entities.insert(e.id.clone(), ents);
+    }
+    seed_entities.retain(|ent| *entity_df.get(ent).unwrap_or(&0) <= df_cap);
+    if seed_entities.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matched: HashMap<String, HashSet<String>> = HashMap::new();
+    for e in pool {
+        if scored_ids.contains(e.id.as_str()) {
+            continue;
+        }
+        for ent in &pool_entities[&e.id] {
+            if seed_entities.contains(ent) {
+                matched.entry(e.id.clone()).or_default().insert(ent.clone());
+            }
+        }
+    }
+    if matched.is_empty() {
+        return Vec::new();
+    }
+
+    // BM25 over the seed-entity tokens, for the matched candidates only.
+    let mut q_tokens: Vec<String> = Vec::new();
+    for ent in &seed_entities {
+        for part in ent.split_whitespace() {
+            q_tokens.push(part.to_string());
+        }
+    }
+    q_tokens.sort();
+    q_tokens.dedup();
+    if q_tokens.is_empty() {
+        return Vec::new();
+    }
+    let by_id: HashMap<&str, &EntryMeta> =
+        pool.iter().map(|e| (e.id.as_str(), e)).collect();
+    let mut doc_tokens: HashMap<String, Vec<String>> = HashMap::new();
+    for eid in matched.keys() {
+        let e = by_id[eid.as_str()];
+        let mut subj_vec: Vec<String> = subject_tokens(&e.subject).into_iter().collect();
+        subj_vec.sort();
+        let subj_extra = subj_vec.join(" ");
+        doc_tokens.insert(
+            eid.clone(),
+            tokenize(&format!("{} {} {}", bodies[eid], subj_extra, e.event_date)),
+        );
+    }
+    let bm = bm25_scores(&q_tokens, &doc_tokens, 1.5, 0.45);
+
+    let cap = EXPAND2_DISCOUNT * seed_min;
+    let mut adds: Vec<(f64, EntryMeta)> = Vec::new();
+    for eid in matched.keys() {
+        let raw = EXPAND2_DISCOUNT * bm.get(eid).copied().unwrap_or(0.0);
+        if raw <= 0.0 {
+            continue;
+        }
+        let e = by_id[eid.as_str()];
+        let mut eff = raw;
+        if depth_mode == "soft" && e.depth == "settled" {
+            eff *= settled_factor;
+        }
+        eff = eff.min(cap);
+        if eff > 0.0 {
+            adds.push((eff, e.clone()));
+        }
+    }
+    adds.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| order_pos[&a.1.id].cmp(&order_pos[&b.1.id]))
+    });
+    adds.truncate(EXPAND2_MAX_ADD);
+    adds
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_global_small_budget(
     direct: &[EntryMeta],
@@ -2183,6 +2420,23 @@ fn pack_global_small_budget(
     });
     cand_lines.truncate(if hybrid.is_some() { 180 } else { 130 });
 
+    // Precompute verbatim-span stem sets per candidate line (dedup: a fact
+    // line and the episode line of its source turn share the quoted span)
+    let mut line_verbatim_stems: HashMap<(String, usize), Vec<HashSet<String>>> = HashMap::new();
+    for ((eid, li), _) in &cand_lines {
+        let spans = extract_verbatim_spans(&entry_lines[eid][*li]);
+        if !spans.is_empty() {
+            let sets: Vec<HashSet<String>> = spans
+                .iter()
+                .map(|s| stem_set_of(s))
+                .filter(|s| s.len() >= 4)
+                .collect();
+            if !sets.is_empty() {
+                line_verbatim_stems.insert((eid.clone(), *li), sets);
+            }
+        }
+    }
+
     // Precompute Tier-1 (clean image-stripped), Tier-2, and Tier-3 query-aware Shannon text for candidates
     let mut tier1_map: HashMap<(String, usize), String> = HashMap::new();
     let mut tier2_map: HashMap<(String, usize), String> = HashMap::new();
@@ -2219,7 +2473,7 @@ fn pack_global_small_budget(
     };
     let mut used = legend_cost;
     let mut total_picked = 0usize;
-    let mut picked_stem_sets: Vec<(bool, HashSet<String>)> = Vec::new();
+    let mut picked_lines: Vec<PickedLine> = Vec::new();
     let mut pool = cand_lines;
     let decay = if is_plural_q { 0.82 } else { 0.25 };
 
@@ -2240,18 +2494,16 @@ fn pack_global_small_budget(
             if already_picked {
                 continue;
             }
-            // Skip near-duplicate lines across compact fact entries and source episodes so budget never pays twice
+            // Skip lines whose evidence a picked line already covers (same
+            // source turn via verbatim span, or near-duplicate content) so
+            // the budget never pays twice for the same evidence
             let is_fact_card = entry_is_compact.contains(eid);
             if let Some(cand_stems) = line_toks_set.get(&(eid.clone(), *li)) {
-                if cand_stems.len() >= 4
-                    && picked_stem_sets.iter().any(|(p_fact, ps)| {
-                        *p_fact != is_fact_card && {
-                            let inter = cand_stems.intersection(ps).count();
-                            let min_len = cand_stems.len().min(ps.len()).max(1);
-                            (inter as f64) / (min_len as f64) >= 0.72
-                        }
-                    })
-                {
+                let cand_verbatim: &[HashSet<String>] = line_verbatim_stems
+                    .get(&(eid.clone(), *li))
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                if is_duplicate_line(cand_stems, cand_verbatim, is_fact_card, &picked_lines) {
                     continue;
                 }
             }
@@ -2357,8 +2609,16 @@ fn pack_global_small_budget(
         }
         set.insert(li);
         if let Some(tset) = line_toks_set.get(&(eid.clone(), li)) {
-            if tset.len() >= 4 {
-                picked_stem_sets.push((entry_is_compact.contains(&eid), tset.clone()));
+            let verb = line_verbatim_stems
+                .get(&(eid.clone(), li))
+                .cloned()
+                .unwrap_or_default();
+            if tset.len() >= 4 || !verb.is_empty() {
+                picked_lines.push(PickedLine {
+                    is_fact_card: entry_is_compact.contains(&eid),
+                    stems: tset.clone(),
+                    verbatim_stems: verb,
+                });
             }
         }
         picked_tier.insert((eid.clone(), li), tier);
@@ -2701,6 +2961,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut max_classification: Option<String> = None;
     let mut fatrag_max: usize = 3;
     let mut hybrid_enabled = false;
+    let mut expand2_enabled = false;
     let mut query_vec_arg: Option<String> = None;
     let mut embed_cmd_arg: Option<String> = None;
     let mut hybrid_weight: f64 = 0.60;
@@ -2787,6 +3048,7 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
             "--hybrid" => hybrid_enabled = true,
+            "--expand2" => expand2_enabled = true,
             "--query-vec" => {
                 i += 1; if i >= args.len() { return 2; }
                 query_vec_arg = Some(args[i].clone());
@@ -3021,6 +3283,22 @@ pub fn run(args: &[String]) -> i32 {
                 eff_sc *= cfg.settled_factor;
             }
             scored.push((eff_sc, e.clone()));
+        }
+
+        if expand2_enabled {
+            let adds = entity_expansion_candidates(
+                &pool,
+                &bodies,
+                &scored,
+                &order_pos,
+                &cfg.depth_mode,
+                cfg.settled_factor,
+            );
+            for add in adds {
+                if add.0 >= cfg.min_score {
+                    scored.push(add);
+                }
+            }
         }
 
         if cfg.depth_mode == "hard" {
@@ -3329,3 +3607,148 @@ mod shannon_compression_tests {
         assert!(dot_f32(&a, &c).abs() < 1e-5);
     }
 }
+
+#[cfg(test)]
+mod stage3_readside_tests {
+    use super::*;
+
+    fn stems(words: &[&str]) -> HashSet<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    fn picked(is_fact: bool, stems: HashSet<String>, verbatim: Vec<HashSet<String>>) -> PickedLine {
+        PickedLine { is_fact_card: is_fact, stems, verbatim_stems: verbatim }
+    }
+
+    #[test]
+    fn verbatim_spans_extracted_from_quotes() {
+        assert_eq!(
+            extract_verbatim_spans("Melanie: camping (May 2023) \"went camping at Lake Union\""),
+            vec!["went camping at Lake Union".to_string()]
+        );
+        assert!(extract_verbatim_spans("no quotes here").is_empty());
+        assert!(extract_verbatim_spans("unclosed \"quote").is_empty());
+        assert_eq!(
+            extract_verbatim_spans("\"first span\" and \"second span\"").len(),
+            2
+        );
+    }
+
+    #[test]
+    fn dedup_verbatim_rule_links_fact_to_source_episode() {
+        // Picked: the full episode turn line.
+        let ep = picked(
+            false,
+            stems(&["melanie", "went", "camp", "lake", "union", "last", "weekend", "with", "jon"]),
+            vec![],
+        );
+        // Candidate: a fact line whose paraphrase dilutes overall overlap to
+        // 4/9 = 0.44 (below the 0.72 cross-type rule) but whose quoted
+        // verbatim span is fully contained in the episode line.
+        let fact_stems = stems(&["melanie", "enjoy", "outdoor", "activ", "often", "went", "camp", "lake", "union"]);
+        let fact_verbatim = vec![stems(&["went", "camp", "lake", "union"])];
+        assert!(is_duplicate_line(&fact_stems, &fact_verbatim, true, &[ep]));
+
+        // Reverse direction: fact picked first, episode line is the candidate.
+        let fact_picked = picked(true, fact_stems.clone(), fact_verbatim.clone());
+        let ep_stems = stems(&["melanie", "went", "camp", "lake", "union", "last", "weekend", "with", "jon"]);
+        assert!(is_duplicate_line(&ep_stems, &[], false, &[fact_picked]));
+    }
+
+    #[test]
+    fn dedup_same_type_near_identical_only() {
+        let base = picked(
+            false,
+            stems(&["jon", "rent", "kayak", "boathouse", "twenty", "dollar", "day", "weekend", "morn", "group"]),
+            vec![],
+        );
+        // 9/10 shared, same length class -> duplicate.
+        let near = stems(&["jon", "rent", "kayak", "boathouse", "twenty", "dollar", "day", "weekend", "morn", "solo"]);
+        assert!(is_duplicate_line(&near, &[], false, &[base.clone()]));
+        // 8/10 shared -> distinct evidence, kept.
+        let distinct = stems(&["jon", "rent", "kayak", "boathouse", "twenty", "dollar", "day", "weekend", "canoe", "solo"]);
+        assert!(!is_duplicate_line(&distinct, &[], false, &[base.clone()]));
+        // Short line fully contained in a much longer picked line -> kept
+        // (containment alone must not drop a distinct short evidence turn).
+        let short = stems(&["jon", "rent", "kayak", "boathouse", "twenty"]);
+        assert!(!is_duplicate_line(&short, &[], false, &[base]));
+    }
+
+    #[test]
+    fn dedup_cross_type_threshold_and_short_line_gate() {
+        let ep = picked(
+            false,
+            stems(&["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8", "i9", "j10"]),
+            vec![],
+        );
+        // Cross-type containment 6/8 = 0.75 >= 0.72 -> duplicate.
+        let fact_hi = stems(&["a1", "b2", "c3", "d4", "e5", "f6", "x1", "x2"]);
+        assert!(is_duplicate_line(&fact_hi, &[], true, &[ep.clone()]));
+        // Cross-type containment 5/8 = 0.625 < 0.72 -> kept.
+        let fact_lo = stems(&["a1", "b2", "c3", "d4", "e5", "x1", "x2", "x3"]);
+        assert!(!is_duplicate_line(&fact_lo, &[], true, &[ep.clone()]));
+        // Lines under the 4-stem gate are never dropped by the stem rules.
+        let tiny = stems(&["a1", "b2", "c3"]);
+        let tiny_picked = picked(false, stems(&["a1", "b2", "c3"]), vec![]);
+        assert!(!is_duplicate_line(&tiny, &[], false, &[tiny_picked]));
+    }
+
+    fn meta(id: &str) -> EntryMeta {
+        EntryMeta {
+            id: id.to_string(),
+            file: format!("entries/{}.md", id),
+            etype: "episode".to_string(),
+            subject: "shared".to_string(),
+            parent: String::new(),
+            for_field: String::new(),
+            depth: "surface".to_string(),
+            pin: false,
+            ttl_days: None,
+            updated: "2023-05-01".to_string(),
+            event_date: "2023-05-01".to_string(),
+            salience: 3,
+            status: "active".to_string(),
+            keywords: Vec::new(),
+            related: Vec::new(),
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn expand2_adds_only_unscored_entity_matches_below_seed_cap() {
+        let seed = meta("seed-1");
+        let bridge = meta("bridge-1");
+        let unrelated = meta("unrelated-1");
+        let mut bodies = HashMap::new();
+        bodies.insert("seed-1".to_string(), "Melanie went camping at Lake Union last weekend.".to_string());
+        bodies.insert("bridge-1".to_string(), "Jon: The boathouse at Lake Union rents kayaks for twenty dollars.".to_string());
+        bodies.insert("unrelated-1".to_string(), "Jon: I cooked pasta with tomatoes for dinner.".to_string());
+        let pool = vec![seed.clone(), bridge.clone(), unrelated.clone()];
+        let scored = vec![(10.0, seed)];
+        let order_pos: HashMap<String, usize> = pool
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.clone(), i))
+            .collect();
+
+        let adds = entity_expansion_candidates(&pool, &bodies, &scored, &order_pos, "soft", 0.90);
+        assert_eq!(adds.len(), 1, "adds: {:?}", adds.iter().map(|(_, e)| &e.id).collect::<Vec<_>>());
+        assert_eq!(adds[0].1.id, "bridge-1");
+        assert!(adds[0].0 > 0.0 && adds[0].0 <= EXPAND2_DISCOUNT * 10.0);
+
+        // Deterministic: identical inputs -> identical output.
+        let adds2 = entity_expansion_candidates(&pool, &bodies, &scored, &order_pos, "soft", 0.90);
+        assert_eq!(adds.len(), adds2.len());
+        assert_eq!(adds[0].1.id, adds2[0].1.id);
+        assert_eq!(adds[0].0, adds2[0].0);
+
+        // Cap follows the weakest seed: with seed score 2.0 nothing exceeds 1.7.
+        let scored_low = vec![(2.0, meta("seed-1"))];
+        let adds_low = entity_expansion_candidates(&pool, &bodies, &scored_low, &order_pos, "soft", 0.90);
+        assert!(adds_low.iter().all(|(s, _)| *s <= EXPAND2_DISCOUNT * 2.0));
+
+        // No seeds -> no expansion.
+        assert!(entity_expansion_candidates(&pool, &bodies, &[], &order_pos, "soft", 0.90).is_empty());
+    }
+}
+
