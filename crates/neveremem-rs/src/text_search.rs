@@ -194,7 +194,35 @@ fn sent_split_extract_re() -> &'static Regex {
 }
 
 pub fn normalize(text: &str) -> String {
-    text.nfkc().collect::<String>().to_lowercase()
+    let nfkc: String = text.nfkc().collect();
+    let mut out = String::with_capacity(nfkc.len());
+    for ch in nfkc.chars() {
+        match ch {
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'ς' => out.push('σ'),
+            'İ' => out.push_str("i\u{0307}"),
+            'ŉ' => out.push_str("\u{02bc}n"),
+            'ǰ' => out.push_str("j\u{030c}"),
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => out.push_str("st"),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    if lc == 'ß' {
+                        out.push_str("ss");
+                    } else if lc == 'ς' {
+                        out.push('σ');
+                    } else {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn stem_en(word: &str) -> String {
