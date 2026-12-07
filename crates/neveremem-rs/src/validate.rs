@@ -122,8 +122,15 @@ fn check_locked_git(root: &Path, failures: &mut Vec<String>) {
             .unwrap_or_default();
         if !cur_path.exists() {
             failures.push(format!("{}: locked entry was deleted", label));
-        } else if fs::read_to_string(&cur_path).unwrap_or_default() != head_text {
-            failures.push(format!("{}: locked entry was modified", label));
+        } else {
+            let cur_norm = fs::read_to_string(&cur_path)
+                .unwrap_or_default()
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
+            let head_norm = head_text.replace("\r\n", "\n").replace('\r', "\n");
+            if cur_norm != head_norm {
+                failures.push(format!("{}: locked entry was modified", label));
+            }
         }
     }
 }
