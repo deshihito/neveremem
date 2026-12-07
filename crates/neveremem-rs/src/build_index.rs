@@ -104,13 +104,9 @@ pub fn load_entries(root: &Path) -> Vec<IndexEntry> {
         let ttl_val = match fm.get("ttl_days") {
             Some(v) => {
                 let s = v.to_string_lossy();
-                if s.is_empty() {
-                    None
-                } else {
-                    match s.parse::<i64>() {
-                        Ok(n) if n > 0 => Some(n),
-                        _ => None,
-                    }
+                match crate::frontmatter::parse_unicode_int(&s) {
+                    Some(n) if n > 0 => Some(n),
+                    _ => None,
                 }
             }
             None => None,

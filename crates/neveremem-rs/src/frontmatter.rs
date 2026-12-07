@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 
 pub const FIELD_ORDER: &[&str] = &[
     "id", "type", "subject", "parent", "for", "depth", "updated",
@@ -65,9 +66,18 @@ pub fn fm_is_true(fm: &Frontmatter, key: &str) -> bool {
     }
 }
 
+pub fn parse_unicode_int(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized: String = trimmed.nfkc().collect();
+    normalized.parse::<i64>().ok()
+}
+
 pub fn fm_get_int(fm: &Frontmatter, key: &str, default: i64) -> i64 {
     match fm.get(key) {
-        Some(FmValue::Str(s)) => s.parse::<i64>().unwrap_or(default),
+        Some(FmValue::Str(s)) => parse_unicode_int(s).unwrap_or(default),
         _ => default,
     }
 }
