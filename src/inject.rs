@@ -1021,7 +1021,7 @@ fn compact_session_header(hdr: &str) -> String {
             _ => "",
         }
     };
-    let dmy = DMY_RE.get_or_init(|| Regex::new(r"(?i)(\d{1,2})\s+([A-Za-z]+),?\s+(\d{4})").unwrap());
+    let dmy = DMY_RE.get_or_init(|| Regex::new(r"(?i)([0-9]{1,2})\s+([A-Za-z]+),?\s+([0-9]{4})").unwrap());
     if let Some(c) = dmy.captures(hdr) {
         let mn = mon_num(&c[2]);
         if !mn.is_empty() {
@@ -1029,7 +1029,7 @@ fn compact_session_header(hdr: &str) -> String {
             return format!("[{}/{}/{}]", mn, &c[1], yr);
         }
     }
-    let mdy = MDY_RE.get_or_init(|| Regex::new(r"(?i)([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})").unwrap());
+    let mdy = MDY_RE.get_or_init(|| Regex::new(r"(?i)([A-Za-z]+)\s+([0-9]{1,2}),?\s+([0-9]{4})").unwrap());
     if let Some(c) = mdy.captures(hdr) {
         let mn = mon_num(&c[1]);
         if !mn.is_empty() {
