@@ -333,11 +333,23 @@ def _item_survives(item: FidelityItem, combined_facts_lower: str) -> bool:
                 alt = val_low.replace(full_m, abbr_m)
                 if re.search(rf"(?<![a-z0-9]){re.escape(alt)}(?![a-z0-9])", combined_facts_lower):
                     return True
-        # Accept reordered date forms (e.g. "July 4, 2023" <-> "4 July 2023") only when all
-        # significant tokens appear with exact word boundaries inside a compact <= 4-word span.
-        toks = [t for t in re.findall(r"[a-z0-9]+", val_low) if t not in {"a", "the", "of", "on"}]
+        # Accept reordered/abbreviated/ordinal date forms (e.g. "July 4, 2023" <-> "4th Jul 2023",
+        # "May 5" <-> "May 5th", "Aug 5" <-> "August 5") when all significant normalized tokens
+        # appear with exact word boundaries inside a compact <= 4-word span.
+        abbr_to_full = {v: k for k, v in MONTH_ABBREV.items()}
+        abbr_to_full["sept"] = "september"
+
+        def _norm_date_tok(t: str) -> str:
+            t = re.sub(r"^(\d{1,2})(?:st|nd|rd|th)$", r"\1", t)
+            return abbr_to_full.get(t, t)
+
+        toks = [
+            _norm_date_tok(t)
+            for t in re.findall(r"[a-z0-9]+", val_low)
+            if t not in {"a", "the", "of", "on"}
+        ]
         if toks:
-            fact_words = re.findall(r"[a-z0-9]+", combined_facts_lower)
+            fact_words = [_norm_date_tok(t) for t in re.findall(r"[a-z0-9]+", combined_facts_lower)]
             win_len = max(len(toks) + 2, 4)
             tok_set = set(toks)
             for i in range(max(1, len(fact_words) - win_len + 1)):
