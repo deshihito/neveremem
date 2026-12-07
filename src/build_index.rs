@@ -228,9 +228,11 @@ pub fn run(args: &[String]) -> i32 {
     let mut repo: Option<String> = None;
     let mut top_limit: usize = TOP_LIMIT;
     let mut max_chars: usize = DEFAULT_MAX_CHARS;
+    let mut quiet = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--quiet" => quiet = true,
             "--top-limit" => {
                 i += 1;
                 if i >= args.len() {
@@ -344,7 +346,9 @@ pub fn run(args: &[String]) -> i32 {
         } else {
             format!(" + {} domains", reserved_domains.len())
         };
-        println!("indexed {} entries, flat{}", entries.len(), suffix);
+        if !quiet {
+            println!("indexed {} entries, flat{}", entries.len(), suffix);
+        }
         return 0;
     }
 
@@ -402,12 +406,14 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         format!(" + {} domains", reserved_domains.len())
     };
-    println!(
-        "indexed {} entries, top {} + {} overflow subjects{}",
-        entries.len(),
-        top_entries.len(),
-        groups.len(),
-        dom_suffix
-    );
+    if !quiet {
+        println!(
+            "indexed {} entries, top {} + {} overflow subjects{}",
+            entries.len(),
+            top_entries.len(),
+            groups.len(),
+            dom_suffix
+        );
+    }
     0
 }

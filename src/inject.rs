@@ -1086,10 +1086,50 @@ fn is_always_keep(low: &str) -> bool {
     )
 }
 
+fn compact_image_tags(line: &str) -> String {
+    static IMG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = IMG_RE.get_or_init(|| Regex::new(r"(?i)\[Image:([^\]]*)\]").unwrap());
+    if !re.is_match(line) {
+        return line.to_string();
+    }
+    re.replace_all(line, |caps: &regex::Captures| {
+        let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let mut keep: Vec<&str> = Vec::new();
+        for w in inner.split(|c: char| !c.is_alphanumeric()) {
+            if w.len() <= 2 {
+                continue;
+            }
+            let low = w.to_ascii_lowercase();
+            if is_shannon_stop(&low)
+                || matches!(
+                    low.as_str(),
+                    "image" | "photo" | "picture" | "photograph" | "showing" | "shows"
+                        | "holding" | "standing" | "sitting" | "wearing" | "smiling"
+                        | "looking" | "person" | "people" | "man" | "woman" | "background"
+                        | "foreground" | "front" | "their" | "hand" | "hands"
+                )
+            {
+                continue;
+            }
+            keep.push(w);
+            if keep.len() >= 3 {
+                break;
+            }
+        }
+        if keep.is_empty() {
+            String::new()
+        } else {
+            format!("[img:{}]", keep.join(" "))
+        }
+    })
+    .into_owned()
+}
+
 fn compress_line_shannon(
     line: &str,
     alias_map: &HashMap<String, String>,
     stem_idf: &HashMap<String, f64>,
+    q_stem_weights: &HashMap<String, f64>,
     idf_thresh: f64,
     max_words: usize,
 ) -> String {
@@ -1107,11 +1147,14 @@ fn compress_line_shannon(
         return line.to_string();
     }
 
-    let (prefix, body_raw) = if let Some((spk, rest)) = split_speaker_prefix(line) {
+    let cleaned_img = compact_image_tags(line);
+    let line_ref = cleaned_img.as_str();
+
+    let (prefix, body_raw) = if let Some((spk, rest)) = split_speaker_prefix(line_ref) {
         let p = alias_map.get(spk).map(|a| format!("{}:", a)).unwrap_or_else(|| format!("{}: ", spk));
         (p, rest)
     } else {
-        (String::new(), line)
+        (String::new(), line_ref)
     };
 
     // Split into sentences and drop pure-question sentences & short greeting/reaction sentences
@@ -1165,8 +1208,17 @@ fn compress_line_shannon(
 
     let body = kept.join(" ");
     let words: Vec<&str> = body.split_whitespace().collect();
-    let mut scored: Vec<(usize, String, f64)> = Vec::new();
-    let mut fallback_nonstop: Vec<(usize, String, f64)> = Vec::new();
+    // Pass 1: clean words and locate query-match positions for +-2 answer-window protection
+    struct TokInfo {
+        clean: String,
+        low: String,
+        st: String,
+        is_num: bool,
+        has_non_ascii: bool,
+        is_ent: bool,
+    }
+    let mut toks: Vec<TokInfo> = Vec::with_capacity(words.len());
+    let mut hit_pos: Vec<usize> = Vec::new();
     let mut prev_ended_sent = true;
     for (wi, w) in words.iter().enumerate() {
         let clean = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
@@ -1176,24 +1228,46 @@ fn compress_line_shannon(
             continue;
         }
         let low = clean.to_ascii_lowercase();
+        let st = stem_en(&low);
         let is_num = clean.chars().any(|c| c.is_numeric());
         let has_non_ascii = !clean.is_ascii();
         let is_ent = wi > 0
             && !prev_ended_sent
             && clean.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
-            && !matches!(low.as_str(), "i" | "i'm" | "i've" | "i'd" | "i'll" | "image");
+            && !matches!(low.as_str(), "i" | "i'm" | "i've" | "i'd" | "i'll" | "image" | "img");
         prev_ended_sent = ends_sent;
-        if is_shannon_stop(&low) || (!is_num && !has_non_ascii && clean.chars().count() <= 1) {
+        if q_stem_weights.contains_key(&st) {
+            hit_pos.push(toks.len());
+        }
+        toks.push(TokInfo {
+            clean: clean.to_string(),
+            low,
+            st,
+            is_num,
+            has_non_ascii,
+            is_ent,
+        });
+    }
+
+    let mut scored: Vec<(usize, String, f64)> = Vec::new();
+    let mut fallback_nonstop: Vec<(usize, String, f64)> = Vec::new();
+    for (idx, t) in toks.into_iter().enumerate() {
+        if is_shannon_stop(&t.low) || (!t.is_num && !t.has_non_ascii && t.clean.chars().count() <= 1) {
             continue;
         }
-        let v = if is_num || is_ent || has_non_ascii || is_always_keep(&low) {
+        let is_hit = hit_pos.contains(&idx);
+        let near_hit = !is_hit && hit_pos.iter().any(|&hp| hp.abs_diff(idx) <= 2);
+        let base_idf = *stem_idf.get(&t.st).unwrap_or(&3.0);
+        let v = if near_hit {
+            11.0 + base_idf * 0.2
+        } else if t.is_num || t.is_ent || t.has_non_ascii || is_always_keep(&t.low) {
             10.0
         } else {
-            *stem_idf.get(&stem_en(&low)).unwrap_or(&3.0)
+            base_idf
         };
-        fallback_nonstop.push((wi, clean.to_string(), v));
+        fallback_nonstop.push((idx, t.clean.clone(), v));
         if v >= idf_thresh {
-            scored.push((wi, clean.to_string(), v));
+            scored.push((idx, t.clean, v));
         }
     }
 
@@ -1675,19 +1749,21 @@ fn pack_global_small_budget(
     });
     cand_lines.truncate(130);
 
-    // Precompute Tier-2 and Tier-3 Shannon-compressed text for candidates when pyramid compression is active
+    // Precompute Tier-1 (clean image-stripped), Tier-2, and Tier-3 query-aware Shannon text for candidates
+    let mut tier1_map: HashMap<(String, usize), String> = HashMap::new();
     let mut tier2_map: HashMap<(String, usize), String> = HashMap::new();
     let mut tier3_map: HashMap<(String, usize), String> = HashMap::new();
     if use_shannon_pyramid {
         for ((eid, li), _) in &cand_lines {
             let ln = &entry_lines[eid][*li];
+            tier1_map.insert((eid.clone(), *li), compact_image_tags(ln));
             tier2_map.insert(
                 (eid.clone(), *li),
-                compress_line_shannon(ln, &alias_map, &stem_idf, 1.5, 14),
+                compress_line_shannon(ln, &alias_map, &stem_idf, &q_stem_weights, 1.5, 14),
             );
             tier3_map.insert(
                 (eid.clone(), *li),
-                compress_line_shannon(ln, &alias_map, &stem_idf, 2.2, 10),
+                compress_line_shannon(ln, &alias_map, &stem_idf, &q_stem_weights, 2.2, 10),
             );
         }
     }
@@ -1730,7 +1806,13 @@ fn pack_global_small_budget(
             let line_cost = match tier {
                 2 => estimate_tokens(&tier2_map[&(eid.clone(), *li)]),
                 3 => estimate_tokens(&tier3_map[&(eid.clone(), *li)]),
-                _ => entry_line_cost[eid][*li],
+                _ => {
+                    if use_shannon_pyramid {
+                        estimate_tokens(&tier1_map[&(eid.clone(), *li)])
+                    } else {
+                        entry_line_cost[eid][*li]
+                    }
+                }
             };
             let mut cost = line_cost;
             if new_entry {
@@ -1785,7 +1867,13 @@ fn pack_global_small_budget(
         let line_cost = match tier {
             2 => estimate_tokens(&tier2_map[&(eid.clone(), li)]),
             3 => estimate_tokens(&tier3_map[&(eid.clone(), li)]),
-            _ => entry_line_cost[&eid][li],
+            _ => {
+                if use_shannon_pyramid {
+                    estimate_tokens(&tier1_map[&(eid.clone(), li)])
+                } else {
+                    entry_line_cost[&eid][li]
+                }
+            }
         };
         let mut cost = line_cost;
         if new_entry {
@@ -1863,12 +1951,22 @@ fn pack_global_small_budget(
                         match picked_tier.get(&(e.id.clone(), li)).copied().unwrap_or(1) {
                             2 => tier2_map[&(e.id.clone(), li)].clone(),
                             3 => tier3_map[&(e.id.clone(), li)].clone(),
-                            _ => trim_ultra_long_line(
-                                &lines[li],
-                                per_line_cap,
-                                Some(&det.effective_q_set),
-                                Some(&q_idf),
-                            ),
+                            _ => {
+                                let base = if use_shannon_pyramid {
+                                    tier1_map
+                                        .get(&(e.id.clone(), li))
+                                        .map(|s| s.as_str())
+                                        .unwrap_or(lines[li].as_str())
+                                } else {
+                                    lines[li].as_str()
+                                };
+                                trim_ultra_long_line(
+                                    base,
+                                    per_line_cap,
+                                    Some(&det.effective_q_set),
+                                    Some(&q_idf),
+                                )
+                            }
                         }
                     }
                 })
@@ -2667,21 +2765,23 @@ mod shannon_compression_tests {
     fn compress_line_shannon_preserves_ack_facts_single_digits_and_embedded_cjk() {
         let alias = HashMap::new();
         let idf = HashMap::new();
+        let qw = HashMap::new();
 
         let s1 = compress_line_shannon(
             "Alice: Sure, I never eat peanuts. I like almonds.",
             &alias,
             &idf,
+            &qw,
             1.5,
             14,
         );
         assert!(s1.contains("never") && s1.contains("peanuts"), "got: {s1}");
 
-        let s2 = compress_line_shannon("Alice: I take 2 tablets with dinner.", &alias, &idf, 1.5, 14);
+        let s2 = compress_line_shannon("Alice: I take 2 tablets with dinner.", &alias, &idf, &qw, 1.5, 14);
         assert!(s2.split_whitespace().any(|w| w == "2"), "got: {s2}");
         assert!(s2.contains("tablets"), "got: {s2}");
 
-        let s3 = compress_line_shannon("Alice: I moved to 東京 last year.", &alias, &idf, 1.5, 14);
+        let s3 = compress_line_shannon("Alice: I moved to 東京 last year.", &alias, &idf, &qw, 1.5, 14);
         assert!(s3.contains("東京"), "got: {s3}");
     }
 }
