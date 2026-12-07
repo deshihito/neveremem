@@ -1302,6 +1302,49 @@ fn compress_line_shannon(
     format!("{}{}", prefix, joined)
 }
 
+fn edit_dist_le_1(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (al, bl) = (ab.len(), bb.len());
+    if al.abs_diff(bl) > 1 {
+        return false;
+    }
+    if al == bl {
+        let mut first_diff: Option<usize> = None;
+        for i in 0..al {
+            if ab[i] != bb[i] {
+                match first_diff {
+                    None => first_diff = Some(i),
+                    Some(f) => {
+                        // Allow a single adjacent transposition (e.g., "edcuat" vs "educat")
+                        if i == f + 1 && ab[f] == bb[i] && ab[i] == bb[f] {
+                            return ab[i + 1..] == bb[i + 1..];
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        return first_diff.is_some();
+    }
+    let (shorter, longer) = if al < bl { (ab, bb) } else { (bb, ab) };
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut skipped = false;
+    while i < shorter.len() && j < longer.len() {
+        if shorter[i] == longer[j] {
+            i += 1;
+            j += 1;
+        } else if !skipped {
+            skipped = true;
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_global_small_budget(
     direct: &[EntryMeta],
@@ -1316,8 +1359,30 @@ fn pack_global_small_budget(
     if direct.is_empty() || budget == 0 || det.effective_q_set.is_empty() {
         return None;
     }
-    let cand_entries: Vec<&EntryMeta> = direct.iter().take(max_related.clamp(20, 30)).collect();
+    // Keep top episode/general entries intact so synthesized agg-* cards never evict source episodes
+    let max_non_agg = max_related.clamp(20, 30);
+    let mut cand_entries: Vec<&EntryMeta> = Vec::new();
+    let mut non_agg_cnt = 0usize;
+    let mut agg_cnt = 0usize;
+    for e in direct {
+        if e.id.starts_with("agg-") {
+            if agg_cnt < 4 {
+                cand_entries.push(e);
+                agg_cnt += 1;
+            }
+        } else if non_agg_cnt < max_non_agg {
+            cand_entries.push(e);
+            non_agg_cnt += 1;
+        }
+        if non_agg_cnt >= max_non_agg && agg_cnt >= 4 {
+            break;
+        }
+    }
     let total_raw_toks: usize = cand_entries.iter().map(|e| estimate_tokens(&bodies[&e.id])).sum();
+    let total_nonempty_lines: usize = cand_entries
+        .iter()
+        .map(|e| bodies[&e.id].lines().filter(|l| !l.trim().is_empty()).count())
+        .sum();
     let has_multiline = cand_entries
         .iter()
         .any(|e| bodies[&e.id].lines().filter(|l| !l.trim().is_empty()).count() > 4);
@@ -1331,7 +1396,9 @@ fn pack_global_small_budget(
     let is_temporal_q = temporal_signals.map(|ts| ts.is_temporal).unwrap_or(false);
     let is_plural_q = is_plural_list_query(raw_query);
     let per_line_cap = (budget / 3).clamp(90, 240);
-    let use_shannon_pyramid = budget <= 650 && total_raw_toks > budget * 3;
+    let avg_line_toks = (total_raw_toks as f64) / (total_nonempty_lines.max(1) as f64);
+    // Avoid double-compressing repos already distilled into short atomic lines (avg <= 14 tok/line)
+    let use_shannon_pyramid = budget <= 650 && total_raw_toks > budget * 3 && avg_line_toks > 14.0;
 
     // Build stemmed query tokens + general-purpose concept expansions
     let mut q_stem_weights: HashMap<String, f64> = HashMap::new();
@@ -1348,6 +1415,7 @@ fn pack_global_small_budget(
     // Split each candidate entry into lines and build stemmed line-level token map
     let mut entry_lines: HashMap<String, Vec<String>> = HashMap::new();
     let mut entry_has_hdr: HashMap<String, bool> = HashMap::new();
+    let mut entry_is_compact: HashSet<String> = HashSet::new();
     let mut entry_line_cost: HashMap<String, Vec<usize>> = HashMap::new();
     let mut line_toks_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut line_toks_set: HashMap<(String, usize), HashSet<String>> = HashMap::new();
@@ -1373,6 +1441,14 @@ fn pack_global_small_budget(
             .iter()
             .map(|l| estimate_tokens(l).min(per_line_cap))
             .collect();
+        let entry_avg_tok = if !costs.is_empty() {
+            (costs.iter().sum::<usize>() as f64) / (costs.len() as f64)
+        } else {
+            999.0
+        };
+        if e.etype == "fact" && entry_avg_tok <= 22.0 {
+            entry_is_compact.insert(eid.clone());
+        }
 
         if let Some(p_map) = det.passage_scores_by_entry.get(eid) {
             let spans = split_passages_with_spans(&bodies[eid], 4, 2, 900);
@@ -1446,6 +1522,25 @@ fn pack_global_small_budget(
         .iter()
         .map(|(t, &d)| (t.clone(), ((n_lines - (d as f64) + 0.5) / ((d as f64) + 0.5) + 1.0).ln()))
         .collect();
+    // Edit-distance-1 typo fallback for zero-hit ASCII query stems (e.g. "educaton" -> "educat")
+    let zero_hit_stems: Vec<String> = q_stem_weights
+        .iter()
+        .filter(|(k, &w)| w >= 0.9 && k.is_ascii() && k.len() >= 5 && !all_line_df.contains_key(k.as_str()))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for zs in zero_hit_stems {
+        let mut best_match: Option<(usize, String)> = None;
+        for (cand, &df) in &all_line_df {
+            if cand.is_ascii() && cand.len() >= 4 && edit_dist_le_1(&zs, cand) {
+                if best_match.as_ref().map(|(bdf, _)| df > *bdf).unwrap_or(true) {
+                    best_match = Some((df, cand.clone()));
+                }
+            }
+        }
+        if let Some((_, m)) = best_match {
+            q_stem_weights.entry(m).or_insert(0.85);
+        }
+    }
     let q_idf: HashMap<String, f64> = q_stem_weights
         .keys()
         .map(|qt| {
@@ -1604,7 +1699,8 @@ fn pack_global_small_budget(
                 _ => {}
             }
 
-            if self_b > 0.0 || adj_b > 0.0 || sp_sc > 0.0 || t_line_boost > 0.0 || p_prior > 0.0 {
+            let compact_card_match = entry_is_compact.contains(eid) && e_norm >= 0.85;
+            if self_b > 0.0 || adj_b > 0.0 || sp_sc > 0.0 || t_line_boost > 0.0 || p_prior > 0.0 || compact_card_match {
                 line_score.insert((eid.clone(), li), sc);
             }
         }
@@ -1756,15 +1852,21 @@ fn pack_global_small_budget(
     if use_shannon_pyramid {
         for ((eid, li), _) in &cand_lines {
             let ln = &entry_lines[eid][*li];
-            tier1_map.insert((eid.clone(), *li), compact_image_tags(ln));
-            tier2_map.insert(
-                (eid.clone(), *li),
-                compress_line_shannon(ln, &alias_map, &stem_idf, &q_stem_weights, 1.5, 14),
-            );
-            tier3_map.insert(
-                (eid.clone(), *li),
-                compress_line_shannon(ln, &alias_map, &stem_idf, &q_stem_weights, 2.2, 10),
-            );
+            let clean = compact_image_tags(ln);
+            tier1_map.insert((eid.clone(), *li), clean.clone());
+            if entry_is_compact.contains(eid) && estimate_tokens(&clean) <= 16 {
+                tier2_map.insert((eid.clone(), *li), clean.clone());
+                tier3_map.insert((eid.clone(), *li), clean);
+            } else {
+                tier2_map.insert(
+                    (eid.clone(), *li),
+                    compress_line_shannon(ln, &alias_map, &stem_idf, &q_stem_weights, 1.5, 14),
+                );
+                tier3_map.insert(
+                    (eid.clone(), *li),
+                    compress_line_shannon(ln, &alias_map, &stem_idf, &q_stem_weights, 2.2, 10),
+                );
+            }
         }
     }
 
@@ -1779,13 +1881,15 @@ fn pack_global_small_budget(
     };
     let mut used = legend_cost;
     let mut total_picked = 0usize;
+    let mut picked_stem_sets: Vec<(bool, HashSet<String>)> = Vec::new();
     let mut pool = cand_lines;
     let decay = if is_plural_q { 0.82 } else { 0.25 };
 
+    let (t1_cap, t2_cap) = (3usize, 17usize);
     while !pool.is_empty() {
-        let tier: u8 = if !use_shannon_pyramid || total_picked < 3 {
+        let tier: u8 = if !use_shannon_pyramid || total_picked < t1_cap {
             1
-        } else if total_picked < 17 {
+        } else if total_picked < t2_cap {
             2
         } else {
             3
@@ -1797,6 +1901,21 @@ fn pack_global_small_budget(
             let already_picked = picked_by_entry.get(eid).map(|s| s.contains(li)).unwrap_or(false);
             if already_picked {
                 continue;
+            }
+            // Skip near-duplicate lines across compact fact entries and source episodes so budget never pays twice
+            let is_fact_card = entry_is_compact.contains(eid);
+            if let Some(cand_stems) = line_toks_set.get(&(eid.clone(), *li)) {
+                if cand_stems.len() >= 4
+                    && picked_stem_sets.iter().any(|(p_fact, ps)| {
+                        *p_fact != is_fact_card && {
+                            let inter = cand_stems.intersection(ps).count();
+                            let min_len = cand_stems.len().min(ps.len()).max(1);
+                            (inter as f64) / (min_len as f64) >= 0.72
+                        }
+                    })
+                {
+                    continue;
+                }
             }
             let has_hdr = entry_has_hdr[eid];
             let new_entry = !picked_by_entry.contains_key(eid);
@@ -1899,6 +2018,11 @@ fn pack_global_small_budget(
             set.insert(0);
         }
         set.insert(li);
+        if let Some(tset) = line_toks_set.get(&(eid.clone(), li)) {
+            if tset.len() >= 4 {
+                picked_stem_sets.push((entry_is_compact.contains(&eid), tset.clone()));
+            }
+        }
         picked_tier.insert((eid.clone(), li), tier);
         used += cost;
         total_picked += 1;
@@ -2783,5 +2907,13 @@ mod shannon_compression_tests {
 
         let s3 = compress_line_shannon("Alice: I moved to 東京 last year.", &alias, &idf, &qw, 1.5, 14);
         assert!(s3.contains("東京"), "got: {s3}");
+    }
+
+    #[test]
+    fn edit_dist_le_1_handles_sub_del_ins_and_transposition() {
+        assert!(edit_dist_le_1("educaton", "education"));
+        assert!(edit_dist_le_1("counselor", "counseler"));
+        assert!(edit_dist_le_1("edcuat", "educat"));
+        assert!(!edit_dist_le_1("educat", "swimming"));
     }
 }

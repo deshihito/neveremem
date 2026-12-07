@@ -26,9 +26,9 @@ depth が core の知識は、先頭に区切りなしの1つの地の文とし�
 会話が終わった。覚えておくことを、記憶エントリとして書いてほしい。
 
 形式:
-- 1エントリ = 1つの事柄。本文は自分の知識として、一人称の宣言文で書く。
+- 1エントリ = 1つの事柄。本文は自分の知識として、一人称の簡潔な宣言文で書く（固有表現・数値・日付・否定は削らない）。
 - 型は fact（知識）/ episode（出来事）/ intention（自分の意図）の3つ。
-- frontmatter に id / type / subject / updated / salience（1〜5）/ status / related を付ける。
+- frontmatter に id / type / subject / updated / salience（1〜5）/ status / related を付ける。出来事の日付が分かるなら event_date、検索用の言い換え・上位概念語を keywords に付ける（本文のトークンは消費しない）。
 
 手順:
 1. 索引を見て、関係する既存エントリを開く。
