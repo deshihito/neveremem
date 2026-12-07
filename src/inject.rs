@@ -1187,9 +1187,14 @@ fn pack_global_small_budget(
                 _ => {}
             }
 
-            if self_b > 0.0 || adj_b > 0.0 || sp_sc > 0.0 || p_prior > 0.0 {
+            if self_b > 0.0 || adj_b > 0.0 || sp_sc > 0.0 || t_line_boost > 0.0 || p_prior > 0.0 {
                 line_score.insert((eid.clone(), li), sc);
             }
+        }
+        // Preserve entries matched only via metadata/keywords/graph prior even if no body line matched directly
+        if e_norm > 0.0 && !lines.iter().enumerate().any(|(li, _)| line_score.contains_key(&(eid.clone(), li))) {
+            let fallback_li = if has_hdr && lines.len() > 1 { 1 } else { 0 };
+            line_score.insert((eid.clone(), fallback_li), 0.85 * e_norm);
         }
     }
 
