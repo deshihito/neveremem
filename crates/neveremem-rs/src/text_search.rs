@@ -389,7 +389,7 @@ pub fn temporal_match_boost(entry: &Frontmatter, body: &str, signals: &TemporalS
         for m in &signals.months {
             if m.len() == 7 && evd.starts_with(m.as_str()) {
                 boost += 2.0;
-            } else if m.len() == 2 && evd.len() >= 7 && &evd[5..7] == m.as_str() {
+            } else if m.len() == 2 && evd.get(5..7) == Some(m.as_str()) {
                 boost += 1.2;
             }
         }

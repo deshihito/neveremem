@@ -20,17 +20,17 @@ pub fn parent_re() -> &'static Regex {
 
 fn iso_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$").unwrap())
 }
 
 fn ym_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[0-9]{4}-[0-9]{2}$").unwrap())
 }
 
 fn y_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d{4}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[0-9]{4}$").unwrap())
 }
 
 fn validate_iso_date(label: &str, field: &str, value: &str, failures: &mut Vec<String>) {
