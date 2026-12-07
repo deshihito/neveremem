@@ -1248,9 +1248,7 @@ fn pack_global_small_budget(
                 }
             } else if let Some(pset) = picked_by_entry.get(eid) {
                 let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
-                if !adj {
-                    cost += 2; // "\n...\n" separator
-                }
+                cost += if adj { 1 } else { 2 }; // "\n" or "\n...\n" separator
             }
             if !picked_by_entry.is_empty() && used + cost > budget {
                 continue;
@@ -1293,9 +1291,7 @@ fn pack_global_small_budget(
             }
         } else if let Some(pset) = picked_by_entry.get(&eid) {
             let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
-            if !adj {
-                cost += 2;
-            }
+            cost += if adj { 1 } else { 2 };
         }
         let set = picked_by_entry.entry(eid.clone()).or_default();
         if new_entry && has_hdr {
@@ -1327,43 +1323,59 @@ fn pack_global_small_budget(
         return None;
     }
 
-    // Reconstruct selected entries in direct rank order and render compact bodies
+    // Reconstruct selected entries in direct rank order and enforce exact token budget
     let mut selected_entries: Vec<EntryMeta> = Vec::new();
     let mut packed_bodies: HashMap<String, String> = HashMap::new();
+    let mut actual_used = 0usize;
     for e in &cand_entries {
         let Some(picked_set) = picked_by_entry.get(&e.id) else { continue };
         let lines = &entry_lines[&e.id];
-        let sorted_li: Vec<usize> = picked_set.iter().copied().collect();
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        let mut cur_st = sorted_li[0];
-        let mut cur_en = cur_st + 1;
-        for &li in &sorted_li[1..] {
-            if li <= cur_en {
-                cur_en = li + 1;
-            } else {
-                merged.push((cur_st, cur_en));
-                cur_st = li;
-                cur_en = li + 1;
+        let mut sorted_li: Vec<usize> = picked_set.iter().copied().collect();
+        let render_lines = |idxs: &[usize]| -> String {
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            let mut cur_st = idxs[0];
+            let mut cur_en = cur_st + 1;
+            for &li in &idxs[1..] {
+                if li <= cur_en {
+                    cur_en = li + 1;
+                } else {
+                    merged.push((cur_st, cur_en));
+                    cur_st = li;
+                    cur_en = li + 1;
+                }
             }
+            merged.push((cur_st, cur_en));
+            merged
+                .into_iter()
+                .map(|(st, en)| {
+                    (st..en)
+                        .map(|li| {
+                            trim_ultra_long_line(
+                                &lines[li],
+                                per_line_cap,
+                                Some(&det.effective_q_set),
+                                Some(&q_idf),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect::<Vec<_>>()
+                .join("\n...\n")
+        };
+        let sep_cost = if selected_entries.is_empty() { 0 } else { 1 };
+        let mut rendered = render_lines(&sorted_li);
+        let mut tok_cost = estimate_tokens(&rendered) + sep_cost;
+        while sorted_li.len() > 1 && actual_used + tok_cost > budget {
+            sorted_li.pop();
+            rendered = render_lines(&sorted_li);
+            tok_cost = estimate_tokens(&rendered) + sep_cost;
         }
-        merged.push((cur_st, cur_en));
-        let parts: Vec<String> = merged
-            .into_iter()
-            .map(|(st, en)| {
-                (st..en)
-                    .map(|li| {
-                        trim_ultra_long_line(
-                            &lines[li],
-                            per_line_cap,
-                            Some(&det.effective_q_set),
-                            Some(&q_idf),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .collect();
-        packed_bodies.insert(e.id.clone(), parts.join("\n...\n"));
+        if !selected_entries.is_empty() && actual_used + tok_cost > budget {
+            continue;
+        }
+        actual_used += tok_cost;
+        packed_bodies.insert(e.id.clone(), rendered);
         selected_entries.push((*e).clone());
     }
     Some((selected_entries, packed_bodies))
