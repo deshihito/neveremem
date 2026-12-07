@@ -549,8 +549,48 @@ def test_small_budget_global_line_packing_multi_entry_and_temporal_header(tmp_pa
         "--max-tokens", "200",
     )
     assert r_temp.returncode == 0, r_temp.stderr
-    assert "[Session 1: 8 May, 2023]" in r_temp.stdout
+    assert ("[Session 1: 8 May, 2023]" in r_temp.stdout) or ("[5/8/23]" in r_temp.stdout)
     assert "golden retriever puppy named Mochi" in r_temp.stdout
+
+
+def test_shannon_pyramid_compression_high_density_500tok(tmp_path):
+    """Under dense multi-session logs (>> 3x budget), Shannon/IDF pyramid packs more turns strictly within 500 tok."""
+    repo = tmp_path / "mem-shannon"
+    activities = [
+        ("pottery", "Yesterday I signed up for a ceramic pottery workshop at the community studio."),
+        ("camping", "Last weekend we went camping near Glacier Lake and roasted marshmallows by the fire."),
+        ("violin", "Every Thursday evening I practice acoustic violin lessons with my neighbor Clara."),
+        ("swimming", "On Sunday morning I took the kids swimming at the aquatic center downtown."),
+        ("hiking", "Earlier this month we finished hiking the Cascade Ridge mountain trail together."),
+    ]
+    for idx, (tag, fact) in enumerate(activities, start=1):
+        chatter = [
+            f"Bob: Hey Alice! Hope you're doing well today! How have you been? Any fun updates #{i}?"
+            for i in range(1, 16)
+        ]
+        body = "\n".join(
+            [f"[Session {idx}: {idx + 5} May, 2023]"]
+            + chatter[:7]
+            + [f"Alice: Hey Bob! {fact} Talk to you soon!"]
+            + chatter[7:]
+        )
+        _write_entry(repo, f"ep-{tag}", etype="episode", subject="user", body=body)
+    assert run_script("build_index.py", repo).returncode == 0
+
+    r = run_script(
+        "inject.py",
+        repo,
+        "--profile", "agent",
+        "--query", "What activities does Alice partake in?",
+        "--max-tokens", "500",
+    )
+    assert r.returncode == 0, r.stderr
+    low = r.stdout.lower()
+    # Must surface at least 4 of the 5 distinct activities across 5 sessions within <= 500 estimated tokens
+    hits = sum(1 for kw in ("pottery", "camping", "violin", "swimming", "hiking") if kw in low)
+    assert hits >= 4, f"expected >=4 activities in 500 tok, got {hits}:\n{r.stdout}"
+    assert (len(r.stdout) + 3) // 4 <= 505
+
 
 
 

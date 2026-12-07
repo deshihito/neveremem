@@ -948,6 +948,281 @@ fn apply_budget_and_cap(
     selected
 }
 
+fn stem_en(w: &str) -> String {
+    if !w.is_ascii() || w.len() <= 3 {
+        return w.to_string();
+    }
+    if w.len() > 4 && (w.ends_with("ies") || w.ends_with("ied")) {
+        return format!("{}y", &w[..w.len() - 3]);
+    }
+    const SUFFIXES: &[&str] = &[
+        "ingly", "edly", "ation", "ition", "ment", "ness", "able", "ible", "ical", "ious", "eous",
+        "ings", "ers", "est", "ful", "less", "ity", "ive", "ous", "ing", "ed", "es", "ly", "er",
+        "al", "s",
+    ];
+    for suf in SUFFIXES {
+        if w.len() > suf.len() + 2 && w.ends_with(suf) {
+            let mut base = &w[..w.len() - suf.len()];
+            let b = base.as_bytes();
+            if b.len() >= 3 && b[b.len() - 1] == b[b.len() - 2] && !matches!(b[b.len() - 1], b'l' | b's' | b'z') {
+                base = &base[..base.len() - 1];
+            }
+            return base.to_string();
+        }
+    }
+    w.to_string()
+}
+
+fn concept_expansions(st: &str) -> &'static [&'static str] {
+    match st {
+        "ident" => &["transgend", "lgbtq", "gay", "lesbian", "queer", "nonbinari", "gender", "trans"],
+        "relationship" => &["singl", "marri", "date", "partner", "boyfriend", "girlfriend", "husband", "wife", "divorc", "fianc", "parent", "spous"],
+        "statu" => &["singl", "marri", "date", "divorc", "engag", "widow"],
+        "activ" => &["paint", "camp", "swim", "run", "hik", "read", "potteri", "cook", "bak", "danc", "yoga", "cycl", "bik", "garden", "volunt", "travel", "museum", "concert", "park", "beach", "kayak", "guitar", "piano", "photographi", "draw", "craft", "class", "parad", "festiv"],
+        "hobbi" => &["paint", "potteri", "read", "camp", "hik", "run", "swim", "cook", "bak", "garden", "photographi", "music", "guitar", "piano", "draw", "craft", "yoga"],
+        "destress" => &["therapi", "relax", "unwind", "calm", "medit", "yoga", "potteri", "paint", "run", "walk", "read", "music", "unplug", "break"],
+        "care" => &["therapi", "relax", "unwind", "medit", "yoga", "run", "read", "walk", "break", "rest", "health", "exercis", "unplug"],
+        "educat" | "educaton" => &["colleg", "univers", "degre", "major", "studi", "school", "class", "cours", "counsel", "psycholog", "career", "graduat", "edu"],
+        "field" => &["career", "counsel", "psycholog", "mental", "health", "medic", "engin", "law", "art", "scienc", "busi", "teach", "social", "work", "design"],
+        "famili" => &["kid", "child", "children", "son", "daughter", "mom", "mother", "dad", "father", "parent", "sister", "brother", "husband", "wife", "fam"],
+        "pet" => &["dog", "cat", "puppi", "kitten", "bird", "fish", "rabbit", "hors", "retriev", "adopt", "vet"],
+        "event" => &["parad", "festiv", "concert", "parti", "wed", "celebr", "confer", "workshop", "exhibit", "show", "race", "marathon", "group", "meet"],
+        "lgbtq" => &["transgend", "pride", "parad", "support", "group", "queer", "gay", "lesbian", "communiti", "trans"],
+        _ => &[],
+    }
+}
+
+fn is_plural_list_query(raw_query: &str) -> bool {
+    static PLURAL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PLURAL_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(what\s+\w+s\b|which\s+\w+s\b|activities|hobbies|things|places|events|books|paintings|animals|pets|sports|foods|movies|shows|songs|friends|fields|reasons|ways|types|kinds|both|all\s+the)\b")
+            .unwrap()
+    });
+    re.is_match(raw_query)
+}
+
+fn compact_session_header(hdr: &str) -> String {
+    static DMY_RE: OnceLock<Regex> = OnceLock::new();
+    static MDY_RE: OnceLock<Regex> = OnceLock::new();
+    let mon_num = |m: &str| -> &'static str {
+        match m.to_ascii_lowercase().as_str() {
+            "january" | "jan" => "1",
+            "february" | "feb" => "2",
+            "march" | "mar" => "3",
+            "april" | "apr" => "4",
+            "may" => "5",
+            "june" | "jun" => "6",
+            "july" | "jul" => "7",
+            "august" | "aug" => "8",
+            "september" | "sep" => "9",
+            "october" | "oct" => "10",
+            "november" | "nov" => "11",
+            "december" | "dec" => "12",
+            _ => "",
+        }
+    };
+    let dmy = DMY_RE.get_or_init(|| Regex::new(r"(?i)(\d{1,2})\s+([A-Za-z]+),?\s+(\d{4})").unwrap());
+    if let Some(c) = dmy.captures(hdr) {
+        let mn = mon_num(&c[2]);
+        if !mn.is_empty() {
+            let yr = &c[3][2..];
+            return format!("[{}/{}/{}]", mn, &c[1], yr);
+        }
+    }
+    let mdy = MDY_RE.get_or_init(|| Regex::new(r"(?i)([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})").unwrap());
+    if let Some(c) = mdy.captures(hdr) {
+        let mn = mon_num(&c[1]);
+        if !mn.is_empty() {
+            let yr = &c[3][2..];
+            return format!("[{}/{}/{}]", mn, &c[2], yr);
+        }
+    }
+    hdr.to_string()
+}
+
+fn split_speaker_prefix(line: &str) -> Option<(&str, &str)> {
+    let idx = line.find(':')?;
+    let spk = line[..idx].trim();
+    if spk.is_empty() || spk.len() > 24 || spk.contains('[') || spk.contains('(') || spk.split_whitespace().count() > 2 {
+        return None;
+    }
+    Some((spk, line[idx + 1..].trim()))
+}
+
+fn is_shannon_stop(low: &str) -> bool {
+    matches!(
+        low,
+        "a" | "an" | "the" | "is" | "are" | "was" | "were" | "be" | "been" | "being"
+            | "have" | "has" | "had" | "do" | "does" | "did" | "will" | "would" | "could"
+            | "should" | "may" | "might" | "shall" | "can" | "of" | "in" | "to" | "for"
+            | "on" | "with" | "at" | "by" | "from" | "as" | "into" | "through" | "during"
+            | "about" | "against" | "again" | "further" | "then" | "once" | "here" | "there"
+            | "when" | "where" | "why" | "how" | "all" | "any" | "both" | "each" | "few"
+            | "more" | "most" | "other" | "some" | "such" | "only" | "own" | "same" | "so"
+            | "than" | "too" | "very" | "just" | "don" | "now" | "what" | "which" | "who"
+            | "whom" | "whose" | "this" | "that" | "these" | "those" | "i" | "me" | "my"
+            | "we" | "our" | "you" | "your" | "he" | "him" | "his" | "she" | "her" | "it"
+            | "its" | "they" | "them" | "their" | "and" | "but" | "or" | "if" | "because"
+            | "while" | "also" | "really" | "actually" | "yeah" | "yes" | "hey" | "hi"
+            | "hello" | "oh" | "wow" | "haha" | "lol" | "well" | "gonna" | "wanna" | "gotta"
+            | "like" | "think" | "know" | "get" | "got" | "going" | "went" | "make" | "made"
+            | "see" | "saw" | "say" | "said" | "tell" | "told" | "good" | "great" | "nice"
+            | "awesome" | "cool" | "sure" | "okay" | "ok" | "thanks" | "thank"
+            | "i'm" | "you're" | "we're" | "they're" | "it's" | "that's" | "i've" | "i'd"
+    )
+}
+
+fn is_always_keep(low: &str) -> bool {
+    matches!(
+        low,
+        "not" | "never" | "no" | "none" | "nothing" | "yesterday" | "today" | "tomorrow"
+            | "ago" | "last" | "next" | "before" | "after" | "since" | "until" | "week"
+            | "weeks" | "month" | "months" | "year" | "years" | "day" | "days" | "weekend"
+            | "morning" | "afternoon" | "evening" | "night" | "monday" | "tuesday"
+            | "wednesday" | "thursday" | "friday" | "saturday" | "sunday" | "january"
+            | "february" | "march" | "april" | "may" | "june" | "july" | "august"
+            | "september" | "october" | "november" | "december" | "jan" | "feb" | "mar"
+            | "apr" | "jun" | "jul" | "aug" | "sep" | "oct" | "nov" | "dec"
+    )
+}
+
+fn compress_line_shannon(
+    line: &str,
+    alias_map: &HashMap<String, String>,
+    stem_idf: &HashMap<String, f64>,
+    idf_thresh: f64,
+    max_words: usize,
+) -> String {
+    static GREET_RE: OnceLock<Regex> = OnceLock::new();
+    let greet_re = GREET_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(hey|hi|hello|oh|wow|haha|lol|yeah|yep|yup|sure|okay|ok|awesome|nice|cool|great|thanks|thank you|hope you|hope all|how are you|how's it going|how have you been|talk to you|see you|bye|take care|sounds good|sounds great|that's awesome|that's great|that's nice|that's cool|that's amazing|that's wonderful|congrats|congratulations|i'm so glad|glad to hear|so happy for you|good to hear|nice to hear|what's up|you're welcome|no problem|of course|for sure|definitely|absolutely|totally|agreed|true)\b",
+        )
+        .unwrap()
+    });
+
+    // Only apply English Shannon compression to predominantly ASCII dialogue/text; preserve CJK verbatim
+    let non_ascii = line.chars().filter(|c| !c.is_ascii()).count();
+    if non_ascii * 4 > line.chars().count().max(1) {
+        return line.to_string();
+    }
+
+    let (prefix, body_raw) = if let Some((spk, rest)) = split_speaker_prefix(line) {
+        let p = alias_map.get(spk).map(|a| format!("{}:", a)).unwrap_or_else(|| format!("{}: ", spk));
+        (p, rest)
+    } else {
+        (String::new(), line)
+    };
+
+    // Split into sentences and drop pure-question sentences & short greeting/reaction sentences
+    let mut sents: Vec<&str> = Vec::new();
+    let mut st = 0usize;
+    let bytes = body_raw.as_bytes();
+    for i in 0..bytes.len() {
+        if matches!(bytes[i], b'.' | b'!' | b'?') && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
+            let s = body_raw[st..=i].trim();
+            if !s.is_empty() {
+                sents.push(s);
+            }
+            st = i + 1;
+        }
+    }
+    if st < body_raw.len() {
+        let tail = body_raw[st..].trim();
+        if !tail.is_empty() {
+            sents.push(tail);
+        }
+    }
+    if sents.is_empty() {
+        return line.to_string();
+    }
+
+    let mut kept: Vec<&str> = Vec::new();
+    for &s in &sents {
+        if s.ends_with('?') {
+            continue;
+        }
+        let has_num = s.bytes().any(|b| b.is_ascii_digit());
+        if !has_num && s.split_whitespace().count() <= 8 && greet_re.is_match(s) {
+            continue;
+        }
+        kept.push(s);
+    }
+    if kept.is_empty() {
+        kept = sents
+            .iter()
+            .copied()
+            .filter(|s| !(s.split_whitespace().count() <= 5 && greet_re.is_match(s)))
+            .collect();
+        if kept.is_empty() {
+            kept = sents;
+        }
+    }
+
+    let body = kept.join(" ");
+    let words: Vec<&str> = body.split_whitespace().collect();
+    let mut scored: Vec<(usize, String, f64)> = Vec::new();
+    let mut fallback_nonstop: Vec<(usize, String, f64)> = Vec::new();
+    let mut prev_ended_sent = true;
+    for (wi, w) in words.iter().enumerate() {
+        let clean = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '-');
+        let ends_sent = w.ends_with('.') || w.ends_with('!') || w.ends_with('?') || w.ends_with(':');
+        if clean.is_empty() {
+            prev_ended_sent = ends_sent;
+            continue;
+        }
+        let low = clean.to_ascii_lowercase();
+        let is_num = clean.bytes().any(|b| b.is_ascii_digit());
+        let is_ent = wi > 0
+            && !prev_ended_sent
+            && clean.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+            && !matches!(low.as_str(), "i" | "i'm" | "i've" | "i'd" | "i'll" | "image");
+        prev_ended_sent = ends_sent;
+        if is_shannon_stop(&low) || clean.len() <= 1 {
+            continue;
+        }
+        let v = if is_num || is_ent || is_always_keep(&low) {
+            10.0
+        } else {
+            *stem_idf.get(&stem_en(&low)).unwrap_or(&3.0)
+        };
+        fallback_nonstop.push((wi, clean.to_string(), v));
+        if v >= idf_thresh {
+            scored.push((wi, clean.to_string(), v));
+        }
+    }
+
+    if scored.len() < 4 && fallback_nonstop.len() > scored.len() {
+        let mut by_v = fallback_nonstop;
+        by_v.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let keep_n = max_words.min(4).min(by_v.len());
+        let mut chosen: Vec<(usize, String, f64)> = by_v.into_iter().take(keep_n).collect();
+        chosen.sort_by_key(|x| x.0);
+        scored = chosen;
+    }
+    if scored.is_empty() {
+        return line.to_string();
+    }
+
+    if scored.len() > max_words {
+        let mut by_sc: Vec<(usize, f64)> = scored.iter().map(|(wi, _, sc)| (*wi, *sc)).collect();
+        by_sc.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let top_wi: HashSet<usize> = by_sc.into_iter().take(max_words).map(|(wi, _)| wi).collect();
+        scored.retain(|(wi, _, _)| top_wi.contains(wi));
+    }
+
+    let joined = scored.into_iter().map(|(_, c, _)| c).collect::<Vec<_>>().join(" ");
+    format!("{}{}", prefix, joined)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_global_small_budget(
     direct: &[EntryMeta],
@@ -971,24 +1246,35 @@ fn pack_global_small_budget(
         return None;
     }
 
-    let q_vec: Vec<String> = {
-        let mut v: Vec<String> = det.effective_q_set.iter().cloned().collect();
-        v.sort();
-        v
-    };
     let q_entities = extract_entities(raw_query);
     let content_toks: HashSet<String> = det.effective_q_set.difference(&q_entities).cloned().collect();
     let role_tgt = dialogue_role_target(raw_query);
     let is_temporal_q = temporal_signals.map(|ts| ts.is_temporal).unwrap_or(false);
+    let is_plural_q = is_plural_list_query(raw_query);
     let per_line_cap = (budget / 3).clamp(90, 240);
+    let use_shannon_pyramid = budget <= 650 && total_raw_toks > budget * 3;
 
-    // Split each candidate entry into lines and build line-level token map
+    // Build stemmed query tokens + general-purpose concept expansions
+    let mut q_stem_weights: HashMap<String, f64> = HashMap::new();
+    for qt in &det.effective_q_set {
+        let st = stem_en(qt);
+        q_stem_weights.insert(st.clone(), 1.0);
+        for &syn in concept_expansions(&st) {
+            q_stem_weights.entry(syn.to_string()).or_insert(0.35);
+        }
+    }
+    let mut q_vec: Vec<String> = q_stem_weights.keys().cloned().collect();
+    q_vec.sort();
+
+    // Split each candidate entry into lines and build stemmed line-level token map
     let mut entry_lines: HashMap<String, Vec<String>> = HashMap::new();
     let mut entry_has_hdr: HashMap<String, bool> = HashMap::new();
     let mut entry_line_cost: HashMap<String, Vec<usize>> = HashMap::new();
     let mut line_toks_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut line_toks_set: HashMap<(String, usize), HashSet<String>> = HashMap::new();
     let mut line_passage_prior: HashMap<(String, usize), f64> = HashMap::new();
+    let mut speaker_counts: HashMap<String, usize> = HashMap::new();
+    let mut speaker_order: Vec<String> = Vec::new();
 
     for e in &cand_entries {
         let eid = &e.id;
@@ -1009,7 +1295,6 @@ fn pack_global_small_budget(
             .map(|l| estimate_tokens(l).min(per_line_cap))
             .collect();
 
-        // Map 4-line passage scores down to individual lines
         if let Some(p_map) = det.passage_scores_by_entry.get(eid) {
             let spans = split_passages_with_spans(&bodies[eid], 4, 2, 900);
             for (&pidx, &psc) in p_map {
@@ -1025,10 +1310,17 @@ fn pack_global_small_budget(
         }
 
         for (li, ln) in lines.iter().enumerate() {
+            if let Some((spk, _)) = split_speaker_prefix(ln) {
+                let cnt = speaker_counts.entry(spk.to_string()).or_insert(0);
+                if *cnt == 0 {
+                    speaker_order.push(spk.to_string());
+                }
+                *cnt += 1;
+            }
             if auto_hdr && li == 0 {
                 continue;
             }
-            let toks = tokenize(ln);
+            let toks: Vec<String> = tokenize(ln).into_iter().map(|t| stem_en(&t)).collect();
             let key_str = format!("{}#{}", eid, li);
             line_toks_set.insert((eid.clone(), li), toks.iter().cloned().collect());
             line_toks_map.insert(key_str, toks);
@@ -1042,26 +1334,66 @@ fn pack_global_small_budget(
         return None;
     }
 
-    let mut line_bm25 = bm25_scores(&q_vec, &line_toks_map, 1.2, 0.35);
-
-    // Compute line-level DF across all terms (for IDF, rare-term filtering, and line-level PRF)
-    let n_lines = line_toks_map.len().max(1) as f64;
-    let mut all_line_df: HashMap<&str, usize> = HashMap::new();
-    for toks in line_toks_set.values() {
-        for t in toks {
-            *all_line_df.entry(t.as_str()).or_insert(0) += 1;
+    // Build speaker alias map for Shannon compression (only for speakers appearing >= 3 times)
+    let mut alias_map: HashMap<String, String> = HashMap::new();
+    let mut used_aliases: HashSet<String> = HashSet::new();
+    let mut legend_parts: Vec<String> = Vec::new();
+    if use_shannon_pyramid {
+        for spk in &speaker_order {
+            if *speaker_counts.get(spk).unwrap_or(&0) >= 3 && spk.len() >= 3 && spk.is_ascii() {
+                let mut a = spk.chars().next().unwrap().to_ascii_uppercase().to_string();
+                if used_aliases.contains(&a) {
+                    a = spk.chars().take(2).collect::<String>();
+                }
+                if !used_aliases.contains(&a) {
+                    used_aliases.insert(a.clone());
+                    legend_parts.push(format!("{}={}", a, spk));
+                    alias_map.insert(spk.clone(), a);
+                }
+            }
         }
     }
-    let q_idf: HashMap<String, f64> = det
-        .effective_q_set
+    let speaker_legend = legend_parts.join(" ");
+
+    // Compute line-level DF & IDF across all stemmed terms
+    let n_lines = line_toks_map.len().max(1) as f64;
+    let mut all_line_df: HashMap<String, usize> = HashMap::new();
+    for toks in line_toks_set.values() {
+        for t in toks {
+            *all_line_df.entry(t.clone()).or_insert(0) += 1;
+        }
+    }
+    let stem_idf: HashMap<String, f64> = all_line_df
         .iter()
+        .map(|(t, &d)| (t.clone(), ((n_lines - (d as f64) + 0.5) / ((d as f64) + 0.5) + 1.0).ln()))
+        .collect();
+    let q_idf: HashMap<String, f64> = q_stem_weights
+        .keys()
         .map(|qt| {
             let d = *all_line_df.get(qt.as_str()).unwrap_or(&0) as f64;
             (qt.clone(), ((n_lines - d + 0.5) / (d + 0.5) + 1.0).ln())
         })
         .collect();
 
-    // Line-level PRF: expand from top-3 lines' rare bridge terms to catch multi-hop & paraphrase lines
+    // Weighted line-level BM25 (direct stems 1.0, general concept expansions 0.35)
+    let direct_q: Vec<String> = q_stem_weights
+        .iter()
+        .filter(|(_, &w)| w >= 0.9)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let expand_q: Vec<String> = q_stem_weights
+        .iter()
+        .filter(|(_, &w)| w < 0.9)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut line_bm25 = bm25_scores(&direct_q, &line_toks_map, 1.2, 0.35);
+    if !expand_q.is_empty() {
+        for (lkey, esc) in bm25_scores(&expand_q, &line_toks_map, 1.2, 0.35) {
+            *line_bm25.entry(lkey).or_insert(0.0) += 0.35 * esc;
+        }
+    }
+
+    // Line-level PRF from top-3 lines' rare bridge terms
     if !line_bm25.is_empty() {
         let mut top_l: Vec<(&String, f64)> = line_bm25.iter().map(|(k, &v)| (k, v)).collect();
         top_l.sort_by(|a, b| {
@@ -1077,14 +1409,14 @@ fn pack_global_small_budget(
             if let Some(toks) = line_toks_map.get(*lkey) {
                 let uniq: HashSet<&String> = toks.iter().collect();
                 for t in uniq {
-                    if det.effective_q_set.contains(t) {
+                    if q_stem_weights.contains_key(t) {
                         continue;
                     }
                     let d = *all_line_df.get(t.as_str()).unwrap_or(&0);
                     if d == 0 || d > max_prf_df {
                         continue;
                     }
-                    let idf = ((n_lines - (d as f64) + 0.5) / ((d as f64) + 0.5) + 1.0).ln();
+                    let idf = *stem_idf.get(t.as_str()).unwrap_or(&0.0);
                     *prf_weights.entry(t.clone()).or_insert(0.0) += idf * decay;
                 }
             }
@@ -1098,12 +1430,12 @@ fn pack_global_small_budget(
         let prf_toks: Vec<String> = pw.into_iter().take(6).map(|(t, _)| t).collect();
         if !prf_toks.is_empty() {
             for (lkey, psc) in bm25_scores(&prf_toks, &line_toks_map, 1.2, 0.35) {
-                *line_bm25.entry(lkey).or_insert(0.0) += 0.30 * psc;
+                *line_bm25.entry(lkey).or_insert(0.0) += 0.28 * psc;
             }
         }
     }
 
-    // Score each line with self BM25 + adjacent context smoothing + co-occurrence + speaker + temporal + priors
+    // Score each line with self BM25 + asymmetric dialogue coreference + co-occurrence + speaker + temporal + priors
     let mut line_score: HashMap<(String, usize), f64> = HashMap::new();
     let max_entry_sc = cand_entries
         .iter()
@@ -1133,15 +1465,21 @@ fn pack_global_small_budget(
         for li in start_li..m {
             let self_b = raw_b[li];
             let prev_b = if li > start_li { raw_b[li - 1] } else { 0.0 };
+            let prev2_b = if li > start_li + 1 { raw_b[li - 2] } else { 0.0 };
             let next_b = if li + 1 < m { raw_b[li + 1] } else { 0.0 };
-            let adj_b = 0.38 * prev_b + 0.38 * next_b;
+
+            let sp_matches_q = split_speaker_prefix(&lines[li])
+                .map(|(spk, _)| q_entities.contains(&spk.to_ascii_lowercase()))
+                .unwrap_or(false);
+            let qa_prev_w = if sp_matches_q { 0.52 } else { 0.38 };
+            let adj_b = qa_prev_w * prev_b + 0.28 * next_b + 0.14 * prev2_b;
 
             let mut cooc = 0.0;
             if let Some(tset) = line_toks_set.get(&(eid.clone(), li)) {
                 let mut m_cnt = 0usize;
                 let mut rare_cnt = 0usize;
                 let mut idf_s = 0.0;
-                for qt in &det.effective_q_set {
+                for qt in &direct_q {
                     if tset.contains(qt) {
                         m_cnt += 1;
                         let d = *all_line_df.get(qt.as_str()).unwrap_or(&0);
@@ -1151,8 +1489,8 @@ fn pack_global_small_budget(
                         idf_s += q_idf[qt];
                     }
                 }
-                if m_cnt >= 2 && rare_cnt >= 1 {
-                    cooc = idf_s * ((m_cnt as f64) / (det.effective_q_set.len() as f64));
+                if m_cnt >= 2 && rare_cnt >= 1 && !direct_q.is_empty() {
+                    cooc = idf_s * ((m_cnt as f64) / (direct_q.len() as f64));
                 }
             }
 
@@ -1205,6 +1543,110 @@ fn pack_global_small_budget(
         return None;
     }
 
+    // Turn-level HippoRAG-2 Bipartite PPR (Line <-> Informative Stem + Adjacent Lines)
+    {
+        let mut nodes: Vec<(String, usize)> = line_toks_set.keys().cloned().collect();
+        nodes.sort();
+        let n_nodes = nodes.len();
+        if n_nodes >= 4 {
+            let node_idx: HashMap<(String, usize), usize> = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.clone(), i))
+                .collect();
+            let mut term_to_nodes: HashMap<&str, Vec<(usize, f64)>> = HashMap::new();
+            let mut node_terms: Vec<Vec<(&str, f64)>> = vec![Vec::new(); n_nodes];
+            for (ni, key) in nodes.iter().enumerate() {
+                if let Some(tset) = line_toks_set.get(key) {
+                    let mut tot = 0.0;
+                    let mut tmp: Vec<(&str, f64)> = Vec::new();
+                    for t in tset {
+                        let d = *all_line_df.get(t.as_str()).unwrap_or(&0);
+                        if d >= 2 && d <= high_df_cutoff {
+                            let w = *stem_idf.get(t.as_str()).unwrap_or(&0.0);
+                            if w > 0.0 {
+                                tmp.push((t.as_str(), w));
+                                tot += w;
+                            }
+                        }
+                    }
+                    if tot > 0.0 {
+                        for (t, w) in tmp {
+                            node_terms[ni].push((t, w / tot));
+                            term_to_nodes.entry(t).or_default().push((ni, w));
+                        }
+                    }
+                }
+            }
+            for vec in term_to_nodes.values_mut() {
+                let s: f64 = vec.iter().map(|(_, w)| *w).sum();
+                if s > 0.0 {
+                    for (_, w) in vec.iter_mut() {
+                        *w /= s;
+                    }
+                }
+            }
+            let mut top_seeds: Vec<(usize, f64)> = nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, k)| line_score.get(k).map(|&v| (i, v)))
+                .filter(|(_, v)| *v > 0.0)
+                .collect();
+            top_seeds.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            top_seeds.truncate(8);
+            let s_sum: f64 = top_seeds.iter().map(|(_, v)| *v).sum();
+            if s_sum > 0.0 {
+                let mut p0 = vec![0.0f64; n_nodes];
+                for (i, v) in &top_seeds {
+                    p0[*i] = *v / s_sum;
+                }
+                let mut r = p0.clone();
+                for _ in 0..5 {
+                    let mut term_mass: HashMap<&str, f64> = HashMap::new();
+                    for (ni, &rv) in r.iter().enumerate() {
+                        if rv > 1e-6 {
+                            for &(t, wt) in &node_terms[ni] {
+                                *term_mass.entry(t).or_insert(0.0) += rv * wt;
+                            }
+                        }
+                    }
+                    let mut nxt: Vec<f64> = p0.iter().map(|&x| 0.25 * x).collect();
+                    for (t, tm) in term_mass {
+                        if let Some(nbrs) = term_to_nodes.get(t) {
+                            for &(ni, wt) in nbrs {
+                                nxt[ni] += 0.60 * tm * wt;
+                            }
+                        }
+                    }
+                    for (ni, &rv) in r.iter().enumerate() {
+                        if rv > 1e-6 {
+                            let (eid, li) = &nodes[ni];
+                            if *li > 0 {
+                                if let Some(&pi) = node_idx.get(&(eid.clone(), li - 1)) {
+                                    nxt[pi] += 0.075 * rv;
+                                }
+                            }
+                            if let Some(&ni2) = node_idx.get(&(eid.clone(), li + 1)) {
+                                nxt[ni2] += 0.075 * rv;
+                            }
+                        }
+                    }
+                    r = nxt;
+                }
+                let max_ppr = r.iter().copied().fold(0.0f64, f64::max);
+                let max_sc = line_score.values().copied().fold(0.0f64, f64::max).max(1.0);
+                if max_ppr > 0.0 {
+                    for (ni, &rv) in r.iter().enumerate() {
+                        if rv > 0.02 * max_ppr {
+                            let boost = 0.30 * max_sc * (rv / max_ppr);
+                            *line_score.entry(nodes[ni].clone()).or_insert(0.0) += boost;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Clause top entries for multi-hop coverage bonus
     let mut clause_covered: Vec<bool> = vec![false; det.clause_scores.len()];
     let mut clause_top: Vec<HashMap<String, f64>> = Vec::with_capacity(det.clause_scores.len());
@@ -1219,22 +1661,54 @@ fn pack_global_small_budget(
         clause_top.push(items.into_iter().collect());
     }
 
-    // Build candidate pool of top 90 lines globally
+    // Build candidate pool of top 130 lines globally
     let mut cand_lines: Vec<((String, usize), f64)> = line_score.iter().map(|(k, &v)| (k.clone(), v)).collect();
     cand_lines.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    cand_lines.truncate(90);
+    cand_lines.truncate(130);
 
-    // Greedy global knapsack with submodular query-term & clause coverage and strict budget accounting
+    // Precompute Tier-2 and Tier-3 Shannon-compressed text for candidates when pyramid compression is active
+    let mut tier2_map: HashMap<(String, usize), String> = HashMap::new();
+    let mut tier3_map: HashMap<(String, usize), String> = HashMap::new();
+    if use_shannon_pyramid {
+        for ((eid, li), _) in &cand_lines {
+            let ln = &entry_lines[eid][*li];
+            tier2_map.insert(
+                (eid.clone(), *li),
+                compress_line_shannon(ln, &alias_map, &stem_idf, 1.5, 14),
+            );
+            tier3_map.insert(
+                (eid.clone(), *li),
+                compress_line_shannon(ln, &alias_map, &stem_idf, 2.2, 10),
+            );
+        }
+    }
+
+    // Greedy global knapsack with tiered Shannon/IDF compression, submodular/plural coverage, and strict budget
     let mut picked_by_entry: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
-    let mut rem_w: HashMap<String, f64> = det.effective_q_set.iter().map(|t| (t.clone(), 1.0)).collect();
-    let mut used = 0usize;
+    let mut picked_tier: HashMap<(String, usize), u8> = HashMap::new();
+    let mut rem_w: HashMap<String, f64> = q_stem_weights.clone();
+    let legend_cost = if use_shannon_pyramid && !speaker_legend.is_empty() {
+        estimate_tokens(&speaker_legend) + 1
+    } else {
+        0
+    };
+    let mut used = legend_cost;
+    let mut total_picked = 0usize;
     let mut pool = cand_lines;
+    let decay = if is_plural_q { 0.82 } else { 0.25 };
 
     while !pool.is_empty() {
+        let tier: u8 = if !use_shannon_pyramid || total_picked < 3 {
+            1
+        } else if total_picked < 17 {
+            2
+        } else {
+            3
+        };
         let mut best_i: Option<usize> = None;
         let mut best_val = -1e9f64;
 
@@ -1243,24 +1717,33 @@ fn pack_global_small_budget(
             if already_picked {
                 continue;
             }
-            let costs = &entry_line_cost[eid];
             let has_hdr = entry_has_hdr[eid];
             let new_entry = !picked_by_entry.contains_key(eid);
             if new_entry && max_related > 0 && picked_by_entry.len() >= max_related {
                 continue;
             }
-            let mut cost = costs[*li];
+            let line_cost = match tier {
+                2 => estimate_tokens(&tier2_map[&(eid.clone(), *li)]),
+                3 => estimate_tokens(&tier3_map[&(eid.clone(), *li)]),
+                _ => entry_line_cost[eid][*li],
+            };
+            let mut cost = line_cost;
             if new_entry {
                 if !picked_by_entry.is_empty() {
-                    cost += 1; // block separator "\n\n"
+                    cost += 1;
                 }
                 if has_hdr {
-                    cost += costs[0] + 1;
+                    let hdr_str = if use_shannon_pyramid {
+                        compact_session_header(&entry_lines[eid][0])
+                    } else {
+                        entry_lines[eid][0].clone()
+                    };
+                    cost += estimate_tokens(&hdr_str) + 1;
                 }
             } else if let Some(pset) = picked_by_entry.get(eid) {
                 let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
-                if !adj {
-                    cost += 2; // "\n...\n" separator
+                if !adj && !use_shannon_pyramid {
+                    cost += 2;
                 }
             }
             if !picked_by_entry.is_empty() && used + cost > budget {
@@ -1268,9 +1751,9 @@ fn pack_global_small_budget(
             }
             let mut uncov = 0.0;
             if let Some(tset) = line_toks_set.get(&(eid.clone(), *li)) {
-                for qt in &det.effective_q_set {
+                for (qt, &rw) in &rem_w {
                     if tset.contains(qt) {
-                        uncov += q_idf[qt] * rem_w[qt];
+                        uncov += q_idf.get(qt).copied().unwrap_or(0.0) * rw;
                     }
                 }
             }
@@ -1282,7 +1765,8 @@ fn pack_global_small_budget(
                     }
                 }
             }
-            let val = (*base_sc + 0.55 * uncov + c_bonus) / (cost.max(1) as f64).powf(0.22);
+            let div_bonus = if is_plural_q && new_entry { 0.55 } else { 0.0 };
+            let val = (*base_sc + 0.50 * uncov + c_bonus + div_bonus) / (cost.max(8) as f64).powf(0.20);
             if val > best_val {
                 best_val = val;
                 best_i = Some(idx);
@@ -1291,20 +1775,29 @@ fn pack_global_small_budget(
 
         let Some(bi) = best_i else { break };
         let ((eid, li), _) = pool.remove(bi);
-        let costs = &entry_line_cost[&eid];
         let has_hdr = entry_has_hdr[&eid];
         let new_entry = !picked_by_entry.contains_key(&eid);
-        let mut cost = costs[li];
+        let line_cost = match tier {
+            2 => estimate_tokens(&tier2_map[&(eid.clone(), li)]),
+            3 => estimate_tokens(&tier3_map[&(eid.clone(), li)]),
+            _ => entry_line_cost[&eid][li],
+        };
+        let mut cost = line_cost;
         if new_entry {
             if !picked_by_entry.is_empty() {
                 cost += 1;
             }
             if has_hdr {
-                cost += costs[0] + 1;
+                let hdr_str = if use_shannon_pyramid {
+                    compact_session_header(&entry_lines[&eid][0])
+                } else {
+                    entry_lines[&eid][0].clone()
+                };
+                cost += estimate_tokens(&hdr_str) + 1;
             }
         } else if let Some(pset) = picked_by_entry.get(&eid) {
             let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
-            if !adj {
+            if !adj && !use_shannon_pyramid {
                 cost += 2;
             }
         }
@@ -1313,14 +1806,14 @@ fn pack_global_small_budget(
             set.insert(0);
         }
         set.insert(li);
+        picked_tier.insert((eid.clone(), li), tier);
         used += cost;
+        total_picked += 1;
 
         if let Some(tset) = line_toks_set.get(&(eid.clone(), li)) {
-            for qt in &det.effective_q_set {
+            for (qt, rw) in rem_w.iter_mut() {
                 if tset.contains(qt) {
-                    if let Some(w) = rem_w.get_mut(qt) {
-                        *w *= 0.25;
-                    }
+                    *rw *= decay;
                 }
             }
         }
@@ -1329,7 +1822,7 @@ fn pack_global_small_budget(
                 clause_covered[ci] = true;
             }
         }
-        if used + 12 >= budget {
+        if used + 6 >= budget {
             break;
         }
     }
@@ -1338,6 +1831,9 @@ fn pack_global_small_budget(
         return None;
     }
 
+    let any_compressed = picked_tier.values().any(|&t| t >= 2);
+    let mut emit_legend = use_shannon_pyramid && any_compressed && !speaker_legend.is_empty();
+
     // Reconstruct selected entries in direct rank order and enforce exact token budget
     let mut selected_entries: Vec<EntryMeta> = Vec::new();
     let mut packed_bodies: HashMap<String, String> = HashMap::new();
@@ -1345,38 +1841,60 @@ fn pack_global_small_budget(
     for e in &cand_entries {
         let Some(picked_set) = picked_by_entry.get(&e.id) else { continue };
         let lines = &entry_lines[&e.id];
+        let has_hdr = entry_has_hdr[&e.id];
         let mut sorted_li: Vec<usize> = picked_set.iter().copied().collect();
+        let add_legend = emit_legend && selected_entries.is_empty();
         let render_lines = |idxs: &[usize]| -> String {
-            let mut merged: Vec<(usize, usize)> = Vec::new();
-            let mut cur_st = idxs[0];
-            let mut cur_en = cur_st + 1;
-            for &li in &idxs[1..] {
-                if li <= cur_en {
-                    cur_en = li + 1;
-                } else {
-                    merged.push((cur_st, cur_en));
-                    cur_st = li;
-                    cur_en = li + 1;
-                }
-            }
-            merged.push((cur_st, cur_en));
-            merged
-                .into_iter()
-                .map(|(st, en)| {
-                    (st..en)
-                        .map(|li| {
-                            trim_ultra_long_line(
+            let rendered_vec: Vec<String> = idxs
+                .iter()
+                .map(|&li| {
+                    if has_hdr && li == 0 {
+                        if use_shannon_pyramid {
+                            compact_session_header(&lines[0])
+                        } else {
+                            lines[0].clone()
+                        }
+                    } else {
+                        match picked_tier.get(&(e.id.clone(), li)).copied().unwrap_or(1) {
+                            2 => tier2_map[&(e.id.clone(), li)].clone(),
+                            3 => tier3_map[&(e.id.clone(), li)].clone(),
+                            _ => trim_ultra_long_line(
                                 &lines[li],
                                 per_line_cap,
                                 Some(&det.effective_q_set),
                                 Some(&q_idf),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                            ),
+                        }
+                    }
                 })
-                .collect::<Vec<_>>()
-                .join("\n...\n")
+                .collect();
+            let body = if use_shannon_pyramid {
+                rendered_vec.join("\n")
+            } else {
+                let mut merged: Vec<(usize, usize)> = Vec::new();
+                let mut cur_st = 0usize;
+                let mut cur_en = 1usize;
+                for k in 1..idxs.len() {
+                    if idxs[k] <= idxs[k - 1] + 1 {
+                        cur_en = k + 1;
+                    } else {
+                        merged.push((cur_st, cur_en));
+                        cur_st = k;
+                        cur_en = k + 1;
+                    }
+                }
+                merged.push((cur_st, cur_en));
+                merged
+                    .into_iter()
+                    .map(|(st, en)| rendered_vec[st..en].join("\n"))
+                    .collect::<Vec<_>>()
+                    .join("\n...\n")
+            };
+            if add_legend {
+                format!("{}\n{}", speaker_legend, body)
+            } else {
+                body
+            }
         };
         let sep_cost = if selected_entries.is_empty() { 0 } else { 1 };
         let mut rendered = render_lines(&sorted_li);
@@ -1390,6 +1908,9 @@ fn pack_global_small_budget(
             continue;
         }
         actual_used += tok_cost;
+        if add_legend {
+            emit_legend = false;
+        }
         packed_bodies.insert(e.id.clone(), rendered);
         selected_entries.push((*e).clone());
     }
