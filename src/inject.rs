@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
@@ -1345,6 +1347,207 @@ fn edit_dist_le_1(a: &str, b: &str) -> bool {
     true
 }
 
+struct HybridContext {
+    query_vec: Vec<f32>,
+    entries: HashMap<String, Vec<f32>>,
+    lines: HashMap<String, Vec<f32>>,
+    weight: f64,
+}
+
+fn l2_normalize(mut v: Vec<f32>) -> Vec<f32> {
+    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-12 {
+        for x in &mut v {
+            *x /= norm;
+        }
+    }
+    v
+}
+
+fn dot_f32(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut s = 0.0f64;
+    for i in 0..a.len() {
+        s += (a[i] as f64) * (b[i] as f64);
+    }
+    s
+}
+
+fn parse_f32_vec(v: &Value) -> Option<Vec<f32>> {
+    let arr = v.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(item.as_f64()? as f32);
+    }
+    Some(l2_normalize(out))
+}
+
+fn load_query_vec(query_vec_arg: Option<&str>, embed_cmd: Option<&str>, raw_query: &str) -> Option<Vec<f32>> {
+    if let Some(arg) = query_vec_arg {
+        let trimmed = arg.trim();
+        let text = if trimmed.starts_with('[') {
+            trimmed.to_string()
+        } else {
+            fs::read_to_string(trimmed).ok()?
+        };
+        let val: Value = serde_json::from_str(&text).ok()?;
+        return parse_f32_vec(&val);
+    }
+    if let Some(cmd) = embed_cmd {
+        if raw_query.trim().is_empty() {
+            return None;
+        }
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(raw_query.as_bytes());
+        }
+        let output = child.wait_with_output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let txt = String::from_utf8(output.stdout).ok()?;
+        let val: Value = serde_json::from_str(txt.trim()).ok()?;
+        return parse_f32_vec(&val);
+    }
+    None
+}
+
+fn load_hybrid_context(
+    root: &Path,
+    query_vec_arg: Option<&str>,
+    embed_cmd: Option<&str>,
+    raw_query: &str,
+    weight: f64,
+) -> Option<HybridContext> {
+    let vec_path = root.join("index.vectors.json");
+    if !vec_path.is_file() {
+        return None;
+    }
+    let qv = load_query_vec(query_vec_arg, embed_cmd, raw_query)?;
+    let raw = fs::read_to_string(&vec_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let q_dim = qv.len();
+
+    let mut entries = HashMap::new();
+    if let Some(obj) = val.get("entries").and_then(|v| v.as_object()) {
+        for (k, vv) in obj {
+            if let Some(vec) = parse_f32_vec(vv) {
+                if vec.len() == q_dim {
+                    entries.insert(k.clone(), vec);
+                }
+            }
+        }
+    }
+    let mut lines = HashMap::new();
+    if let Some(obj) = val.get("lines").and_then(|v| v.as_object()) {
+        for (k, vv) in obj {
+            if let Some(vec) = parse_f32_vec(vv) {
+                if vec.len() == q_dim {
+                    lines.insert(k.clone(), vec);
+                }
+            }
+        }
+    }
+    if entries.is_empty() && lines.is_empty() {
+        return None;
+    }
+    Some(HybridContext {
+        query_vec: qv,
+        entries,
+        lines,
+        weight: weight.clamp(0.0, 1.0),
+    })
+}
+
+fn apply_entry_hybrid_rrf(
+    pool: &[EntryMeta],
+    score_map: &mut HashMap<String, f64>,
+    hctx: &HybridContext,
+) {
+    if hctx.entries.is_empty() && hctx.lines.is_empty() {
+        return;
+    }
+    // MaxP (ColBERT-style max-line cosine) per entry: avoids diluting a single answer line in a long session
+    let mut entry_maxp: HashMap<&str, (f64, f64)> = HashMap::new();
+    for (lkey, lvec) in &hctx.lines {
+        if let Some((eid, _)) = lkey.rsplit_once('#') {
+            let cos = dot_f32(&hctx.query_vec, lvec);
+            let slot = entry_maxp.entry(eid).or_insert((0.0, 0.0));
+            if cos > slot.0 {
+                slot.1 = slot.0;
+                slot.0 = cos;
+            } else if cos > slot.1 {
+                slot.1 = cos;
+            }
+        }
+    }
+
+    let mut bm25_ranked: Vec<(f64, String)> = pool
+        .iter()
+        .filter_map(|e| {
+            let s = *score_map.get(&e.id).unwrap_or(&0.0);
+            if s > 0.0 { Some((s, e.id.clone())) } else { None }
+        })
+        .collect();
+    bm25_ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    let bm25_rank: HashMap<String, usize> = bm25_ranked
+        .iter()
+        .enumerate()
+        .map(|(rk, (_, id))| (id.clone(), rk + 1))
+        .collect();
+
+    let mut dense_ranked: Vec<(f64, String)> = pool
+        .iter()
+        .filter_map(|e| {
+            let entry_cos = hctx
+                .entries
+                .get(&e.id)
+                .map(|ev| dot_f32(&hctx.query_vec, ev))
+                .unwrap_or(0.0);
+            let maxp = entry_maxp
+                .get(e.id.as_str())
+                .map(|&(c1, c2)| 0.75 * c1 + 0.25 * c2)
+                .unwrap_or(0.0);
+            let cos = entry_cos.max(maxp);
+            if cos > 0.20 { Some((cos, e.id.clone())) } else { None }
+        })
+        .collect();
+    dense_ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    let dense_rank: HashMap<String, (usize, f64)> = dense_ranked
+        .iter()
+        .enumerate()
+        .map(|(rk, (cos, id))| (id.clone(), (rk + 1, *cos)))
+        .collect();
+
+    let w = hctx.weight;
+    let k = 25.0f64;
+    for e in pool {
+        let r_b = bm25_rank.get(&e.id).map(|&rk| (1.0 - w) / (k + rk as f64)).unwrap_or(0.0);
+        let r_d = dense_rank
+            .get(&e.id)
+            .map(|&(rk, cos)| {
+                if cos > 0.25 { w / (k + rk as f64) } else { 0.0 }
+            })
+            .unwrap_or(0.0);
+        let fused = (r_b + r_d) * 100.0;
+        if fused > 0.0 {
+            score_map.insert(e.id.clone(), fused);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_global_small_budget(
     direct: &[EntryMeta],
@@ -1355,12 +1558,17 @@ fn pack_global_small_budget(
     raw_query: &str,
     budget: usize,
     max_related: usize,
+    hybrid: Option<&HybridContext>,
 ) -> Option<(Vec<EntryMeta>, HashMap<String, String>)> {
     if direct.is_empty() || budget == 0 || det.effective_q_set.is_empty() {
         return None;
     }
     // Keep top episode/general entries intact so synthesized agg-* cards never evict source episodes
-    let max_non_agg = max_related.clamp(20, 30);
+    let max_non_agg = if hybrid.is_some() {
+        max_related.clamp(32, 48)
+    } else {
+        max_related.clamp(20, 30)
+    };
     let mut cand_entries: Vec<&EntryMeta> = Vec::new();
     let mut non_agg_cnt = 0usize;
     let mut agg_cnt = 0usize;
@@ -1836,14 +2044,79 @@ fn pack_global_small_budget(
         clause_top.push(items.into_iter().collect());
     }
 
-    // Build candidate pool of top 130 lines globally
+    // Opt-in Step 3: Line-level Dense + BM25/PPR Reciprocal Rank Fusion
+    if let Some(hctx) = hybrid {
+        if !hctx.lines.is_empty() {
+            let mut lex_ranked: Vec<(f64, (String, usize))> = line_score
+                .iter()
+                .filter(|(_, &s)| s > 0.0)
+                .map(|(k, &s)| (s, k.clone()))
+                .collect();
+            lex_ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+            let lex_rank: HashMap<(String, usize), usize> = lex_ranked
+                .iter()
+                .enumerate()
+                .map(|(rk, (_, k))| (k.clone(), rk + 1))
+                .collect();
+
+            let mut dense_lines: Vec<(f64, (String, usize))> = Vec::new();
+            for e in &cand_entries {
+                let eid = &e.id;
+                let Some(lines) = entry_lines.get(eid) else { continue };
+                let start_li = if *entry_has_hdr.get(eid).unwrap_or(&false) { 1 } else { 0 };
+                for li in start_li..lines.len() {
+                    let lkey = format!("{}#{}", eid, li);
+                    if let Some(lv) = hctx.lines.get(&lkey) {
+                        let cos = dot_f32(&hctx.query_vec, lv);
+                        if cos > 0.30 {
+                            dense_lines.push((cos, (eid.clone(), li)));
+                        }
+                    }
+                }
+            }
+            dense_lines.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+            let dense_rank: HashMap<(String, usize), (usize, f64)> = dense_lines
+                .iter()
+                .enumerate()
+                .map(|(rk, (cos, k))| (k.clone(), (rk + 1, *cos)))
+                .collect();
+
+            let w = hctx.weight;
+            let k_rrf = 25.0f64;
+            let mut all_keys: HashSet<(String, usize)> = line_score.keys().cloned().collect();
+            for (_, k) in dense_lines.iter().take(120) {
+                all_keys.insert(k.clone());
+            }
+            for key in all_keys {
+                let lex_sc = *line_score.get(&key).unwrap_or(&0.0);
+                let r_lex = lex_rank
+                    .get(&key)
+                    .map(|&rk| (1.0 - w) / (k_rrf + rk as f64))
+                    .unwrap_or(0.0);
+                let (r_den, cos_bonus) = dense_rank
+                    .get(&key)
+                    .map(|&(rk, cos)| {
+                        let r = if cos > 0.35 { w / (k_rrf + rk as f64) } else { 0.0 };
+                        let cb = (cos - 0.35).max(0.0) * 12.0 * w;
+                        (r, cb)
+                    })
+                    .unwrap_or((0.0, 0.0));
+                let fused = lex_sc * (1.0 - 0.55 * w) + (r_lex + r_den) * 70.0 + cos_bonus;
+                if fused > 0.0 {
+                    line_score.insert(key, fused);
+                }
+            }
+        }
+    }
+
+    // Build candidate pool of top lines globally
     let mut cand_lines: Vec<((String, usize), f64)> = line_score.iter().map(|(k, &v)| (k.clone(), v)).collect();
     cand_lines.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    cand_lines.truncate(130);
+    cand_lines.truncate(if hybrid.is_some() { 180 } else { 130 });
 
     // Precompute Tier-1 (clean image-stripped), Tier-2, and Tier-3 query-aware Shannon text for candidates
     let mut tier1_map: HashMap<(String, usize), String> = HashMap::new();
@@ -2362,6 +2635,10 @@ pub fn run(args: &[String]) -> i32 {
     let mut fatrag_dirs: Vec<String> = Vec::new();
     let mut max_classification: Option<String> = None;
     let mut fatrag_max: usize = 3;
+    let mut hybrid_enabled = false;
+    let mut query_vec_arg: Option<String> = None;
+    let mut embed_cmd_arg: Option<String> = None;
+    let mut hybrid_weight: f64 = 0.60;
     let mut keywords: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -2442,6 +2719,22 @@ pub fn run(args: &[String]) -> i32 {
                 match args[i].parse::<usize>() {
                     Ok(v) => fatrag_max = v,
                     Err(_) => { eprintln!("error: invalid --fatrag-max"); return 2; }
+                }
+            }
+            "--hybrid" => hybrid_enabled = true,
+            "--query-vec" => {
+                i += 1; if i >= args.len() { return 2; }
+                query_vec_arg = Some(args[i].clone());
+            }
+            "--embed-cmd" => {
+                i += 1; if i >= args.len() { return 2; }
+                embed_cmd_arg = Some(args[i].clone());
+            }
+            "--hybrid-weight" => {
+                i += 1; if i >= args.len() { return 2; }
+                match args[i].parse::<f64>() {
+                    Ok(v) if (0.0..=1.0).contains(&v) => hybrid_weight = v,
+                    _ => { eprintln!("error: invalid --hybrid-weight (expected 0.0..=1.0)"); return 2; }
                 }
             }
             "-h" | "--help" => {
@@ -2620,6 +2913,21 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
 
+        let hybrid_ctx = if hybrid_enabled {
+            load_hybrid_context(
+                root,
+                query_vec_arg.as_deref(),
+                embed_cmd_arg.as_deref(),
+                &raw_query,
+                hybrid_weight,
+            )
+        } else {
+            None
+        };
+        if let Some(ref hctx) = hybrid_ctx {
+            apply_entry_hybrid_rrf(&pool, &mut score_map, hctx);
+        }
+
         let mut scored: Vec<(f64, EntryMeta)> = Vec::new();
         for e in &pool {
             let raw_sc = *score_map.get(&e.id).unwrap_or(&0.0);
@@ -2671,6 +2979,7 @@ pub fn run(args: &[String]) -> i32 {
                     &raw_query,
                     cfg.max_tokens,
                     cfg.max_related,
+                    hybrid_ctx.as_ref(),
                 ) {
                     for (k, v) in packed_map {
                         render_bodies.insert(k, v);
@@ -2915,5 +3224,14 @@ mod shannon_compression_tests {
         assert!(edit_dist_le_1("counselor", "counseler"));
         assert!(edit_dist_le_1("edcuat", "educat"));
         assert!(!edit_dist_le_1("educat", "swimming"));
+    }
+
+    #[test]
+    fn hybrid_l2_normalize_and_dot_compute_cosine_similarity() {
+        let a = l2_normalize(vec![3.0, 4.0]);
+        let b = l2_normalize(vec![6.0, 8.0]);
+        let c = l2_normalize(vec![-4.0, 3.0]);
+        assert!((dot_f32(&a, &b) - 1.0).abs() < 1e-5);
+        assert!(dot_f32(&a, &c).abs() < 1e-5);
     }
 }

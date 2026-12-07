@@ -799,6 +799,92 @@ def test_inject_typo_fallback_and_compact_fact_preserved(tmp_path):
     assert "psychology" in r.stdout and "counseling" in r.stdout
 
 
+def test_inject_hybrid_rrf_recovers_zero_lexical_overlap_and_gracefully_falls_back(tmp_path):
+    """--hybrid uses index.vectors.json (entry MaxP + line-level RRF) to retrieve zero-lexical-overlap
+    facts under 500-token budget, supports --query-vec and --embed-cmd, and falls back when absent."""
+    repo = tmp_path / "mem-hyb"
+    for i in range(5):
+        filler = "\n".join(
+            f"User: Ordinary conversation line {j} about weather and groceries in session {i}."
+            for j in range(18)
+        )
+        _write_entry(
+            repo,
+            f"ep-{i}",
+            etype="episode",
+            subject="shared",
+            updated=f"2023-05-0{i+1}",
+            body=f"[Session {i+1}: {i+1} May, 2023]\n" + filler,
+        )
+    # Zero lexical overlap with query "What is Alice's self-care routine?"
+    _write_entry(
+        repo,
+        "ep-semantic",
+        etype="episode",
+        subject="shared",
+        updated="2023-06-01",
+        body=(
+            "[Session 6: 1 June, 2023]\n"
+            "Alice: Throwing clay on the wheel at the studio clears my head every Sunday.\n"
+            "Alice: I also enjoy long morning laps in the heated pool."
+        ),
+    )
+    run_script("build_index.py", repo)
+
+    # 1. Graceful fallback when index.vectors.json is missing
+    r_fb = run_script(
+        "inject.py", repo,
+        "--profile", "agent",
+        "--query", "weather groceries",
+        "--max-tokens", "500",
+        "--hybrid",
+        "--query-vec", "[1.0, 0.0, 0.0, 0.0]",
+    )
+    assert r_fb.returncode == 0, r_fb.stderr
+    assert "groceries" in r_fb.stdout
+
+    # 2. Write synthetic unit-normalized sidecar index.vectors.json (zero ML runtime needed in CI)
+    sidecar = {
+        "model": "synthetic-test-4d",
+        "dim": 4,
+        "entries": {
+            "ep-semantic": [0.0, 1.0, 0.0, 0.0],
+            "ep-0": [1.0, 0.0, 0.0, 0.0],
+        },
+        "lines": {
+            "ep-semantic#1": [0.0, 1.0, 0.0, 0.0],
+            "ep-semantic#2": [0.0, 0.95, 0.31, 0.0],
+            "ep-0#1": [1.0, 0.0, 0.0, 0.0],
+        },
+    }
+    (repo / "index.vectors.json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+    # Query with --query-vec (inline JSON) recovers zero-lexical-overlap ep-semantic lines
+    r_hyb = run_script(
+        "inject.py", repo,
+        "--profile", "agent",
+        "--query", "What is Alice's self-care routine?",
+        "--max-tokens", "500",
+        "--hybrid",
+        "--query-vec", "[0.0, 1.0, 0.0, 0.0]",
+    )
+    assert r_hyb.returncode == 0, r_hyb.stderr
+    assert "clay" in r_hyb.stdout or "heated pool" in r_hyb.stdout
+
+    # Query with --embed-cmd works identically
+    r_cmd = run_script(
+        "inject.py", repo,
+        "--profile", "agent",
+        "--query", "What is Alice's self-care routine?",
+        "--max-tokens", "500",
+        "--hybrid",
+        "--embed-cmd", "printf '[0.0, 1.0, 0.0, 0.0]'",
+    )
+    assert r_cmd.returncode == 0, r_cmd.stderr
+    assert "clay" in r_cmd.stdout or "heated pool" in r_cmd.stdout
+
+
+
 
 
 
