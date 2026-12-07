@@ -1238,6 +1238,9 @@ fn pack_global_small_budget(
             let costs = &entry_line_cost[eid];
             let has_hdr = entry_has_hdr[eid];
             let new_entry = !picked_by_entry.contains_key(eid);
+            if new_entry && max_related > 0 && picked_by_entry.len() >= max_related {
+                continue;
+            }
             let mut cost = costs[*li];
             if new_entry {
                 if !picked_by_entry.is_empty() {
