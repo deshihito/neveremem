@@ -2,6 +2,7 @@ pub mod browse;
 pub mod build_index;
 pub mod consolidate_gate;
 pub mod decay;
+pub mod distill;
 pub mod find_duplicates;
 pub mod frontmatter;
 pub mod inject;

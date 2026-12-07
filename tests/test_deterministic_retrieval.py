@@ -623,6 +623,75 @@ def test_shannon_compression_preserves_fullwidth_dates_ack_facts_digits_and_cjk(
     assert "東京" in r_fw.stdout
 
 
+def test_distill_extracts_dates_keywords_compacts_bloat_and_respects_locked(tmp_path):
+    """neveremem distill extracts event_date & facet keywords, compacts image/phatic bloat, respects locked & dry-run, and passes validate."""
+    import json
+
+    repo = tmp_path / "mem-distill"
+    body = "\n".join([
+        "[Session 1: 8 May, 2023]",
+        "Bob: Haha nice!",
+        "Alice: Yesterday I signed up for a pottery class and went hiking with my dog Mochi. [Image: a photo of a person holding a frisbee in their hand]",
+        "Alice: Sure, I never eat peanuts and moved to 東京 last year.",
+    ])
+    _write_entry(repo, "ep-session-1", etype="episode", subject="user", body=body)
+    (repo / "entries" / "ep-locked.md").write_text(
+        "---\n"
+        "id: ep-locked\n"
+        "type: episode\n"
+        "subject: user\n"
+        "updated: 2023-05-09\n"
+        "salience: 3\n"
+        "status: active\n"
+        "locked: true\n"
+        "related: []\n"
+        "---\n\n"
+        "[Session 2: 9 May, 2023]\nBob: Haha nice!\nAlice: Locked entry body stays untouched.\n",
+        encoding="utf-8",
+    )
+    assert run_script("build_index.py", repo).returncode == 0
+
+    bin_path = _bin()
+    r_dry = subprocess.run(
+        [bin_path, "distill", str(repo), "--dry-run", "--json"],
+        capture_output=True, text=True, check=True,
+    )
+    dry_stats = json.loads(r_dry.stdout)
+    assert dry_stats["dry_run"] is True
+    assert dry_stats["updated"] == 1
+    assert dry_stats["added_dates"] == 1
+    assert dry_stats["added_keywords"] > 0
+    # Dry-run must not modify files
+    assert "Haha nice!" in (repo / "entries" / "ep-session-1.md").read_text()
+
+    r_run = subprocess.run(
+        [bin_path, "distill", str(repo), "--json"],
+        capture_output=True, text=True, check=True,
+    )
+    stats = json.loads(r_run.stdout)
+    assert stats["dry_run"] is False
+    assert stats["updated"] == 1
+
+    distilled = (repo / "entries" / "ep-session-1.md").read_text()
+    assert "event_date: 2023-05-08" in distilled
+    assert "activities" in distilled
+    assert "pets" in distilled
+    assert "[img:frisbee]" in distilled
+    assert "Haha nice!" not in distilled
+    assert "never eat peanuts" in distilled
+    assert "東京" in distilled
+
+    # Locked entry must remain completely untouched
+    locked_txt = (repo / "entries" / "ep-locked.md").read_text()
+    assert "Haha nice!" in locked_txt
+    assert "event_date:" not in locked_txt
+
+    # Distilled repo must pass neveremem validate with 0 failures
+    r_val = run_script("validate.py", repo)
+    assert r_val.returncode == 0, r_val.stdout + r_val.stderr
+
+
+
 
 
 
