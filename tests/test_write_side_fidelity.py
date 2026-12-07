@@ -144,3 +144,59 @@ def test_extract_conversation_facts_repairs_links_omissions_verbatim_and_passes_
     # Mechanical fidelity gate must pass with 0 violations
     after = fg.check_locomo_dataset([conv], facts_by_conv={"conv-unit": facts})
     assert after["totals"]["total_violations"] == 0
+
+
+def test_clean_sentence_preserves_subject_speaker_name():
+    # Vocative greetings/comma-addresses are stripped, grammatical subjects are preserved
+    assert eaf._clean_sentence("Hey Melanie, I ran today.", {"Melanie", "Mel"}) == "I ran today."
+    assert eaf._clean_sentence("Melanie, great job!", {"Melanie", "Mel"}) == "great job!"
+    assert (
+        eaf._clean_sentence("Melanie went to pottery class.", {"Melanie", "Mel"})
+        == "Melanie went to pottery class."
+    )
+
+
+def test_fidelity_gate_digit_boundary_and_date_proximity():
+    # "5" must not match inside "15"
+    assert not fg._item_survives(fg.FidelityItem("number", "5"), "she ran 15 miles")
+    assert fg._item_survives(fg.FidelityItem("number", "5"), "she ran 5 miles")
+    # "5 May" must not match unrelated "May" and "5" far apart
+    assert not fg._item_survives(
+        fg.FidelityItem("date", "5 May"),
+        "in may she visited paris and later adopted 5 stray cats",
+    )
+    assert fg._item_survives(
+        fg.FidelityItem("date", "5 May"), "she visited paris on may 5 with friends"
+    )
+
+
+def test_write_neveremem_repos_preserves_episodes_when_inplace(tmp_path):
+    conv = {
+        "sample_id": "conv-inplace",
+        "conversation": {
+            "speaker_a": "Alice",
+            "speaker_b": "Bob",
+            "session_1_date_time": "10:00 am on 8 May, 2023",
+            "session_1": [
+                {"dia_id": "D1:1", "speaker": "Alice", "text": "I adopted 2 cats yesterday."}
+            ],
+        },
+        "observation": {},
+    }
+    ep_dir = tmp_path / "repos"
+    ep_file = ep_dir / "conv_0" / "entries" / "ep-s01.md"
+    ep_file.parent.mkdir(parents=True, exist_ok=True)
+    ep_file.write_text("---\nid: ep-s01\ntype: episode\n---\n\nEpisode body.\n", encoding="utf-8")
+
+    facts = {"conv-inplace": eaf.extract_conversation_facts(conv, 0)}
+    eaf.write_neveremem_repos(
+        [conv],
+        facts,
+        out_atomic_dir=None,
+        out_hybrid_dir=ep_dir,
+        episodes_base_dir=ep_dir,
+        neveremem_bin=None,
+    )
+    assert ep_file.exists(), "In-place hybrid write must not delete existing episode files"
+    assert (ep_dir / "conv_0" / "entries" / "facts-s01.md").exists()
+
