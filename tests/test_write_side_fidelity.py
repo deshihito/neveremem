@@ -149,6 +149,7 @@ def test_extract_conversation_facts_repairs_links_omissions_verbatim_and_passes_
 def test_clean_sentence_preserves_subject_speaker_name():
     # Vocative greetings/comma-addresses are stripped, grammatical subjects are preserved
     assert eaf._clean_sentence("Hey Melanie, I ran today.", {"Melanie", "Mel"}) == "I ran today."
+    assert eaf._clean_sentence("Hey Melanie I ran today.", {"Melanie", "Mel"}) == "I ran today."
     assert eaf._clean_sentence("Melanie, great job!", {"Melanie", "Mel"}) == "great job!"
     assert (
         eaf._clean_sentence("Melanie went to pottery class.", {"Melanie", "Mel"})
@@ -168,6 +169,9 @@ def test_fidelity_gate_digit_boundary_and_date_proximity():
     assert fg._item_survives(
         fg.FidelityItem("date", "5 May"), "she visited paris on may 5 with friends"
     )
+    # Ordinal suffixes and bidirectional month abbreviations must match
+    assert fg._item_survives(fg.FidelityItem("date", "May 5"), "event on may 5th")
+    assert fg._item_survives(fg.FidelityItem("date", "Aug 5"), "event on august 5")
 
 
 def test_write_neveremem_repos_preserves_episodes_when_inplace(tmp_path):
@@ -185,8 +189,10 @@ def test_write_neveremem_repos_preserves_episodes_when_inplace(tmp_path):
     }
     ep_dir = tmp_path / "repos"
     ep_file = ep_dir / "conv_0" / "entries" / "ep-s01.md"
+    stale_fact = ep_dir / "conv_0" / "entries" / "facts-s99.md"
     ep_file.parent.mkdir(parents=True, exist_ok=True)
     ep_file.write_text("---\nid: ep-s01\ntype: episode\n---\n\nEpisode body.\n", encoding="utf-8")
+    stale_fact.write_text("---\nid: facts-s99\ntype: fact\n---\n\nStale.\n", encoding="utf-8")
 
     facts = {"conv-inplace": eaf.extract_conversation_facts(conv, 0)}
     eaf.write_neveremem_repos(
@@ -198,5 +204,6 @@ def test_write_neveremem_repos_preserves_episodes_when_inplace(tmp_path):
         neveremem_bin=None,
     )
     assert ep_file.exists(), "In-place hybrid write must not delete existing episode files"
+    assert not stale_fact.exists(), "In-place hybrid write must remove stale facts-s*.md files"
     assert (ep_dir / "conv_0" / "entries" / "facts-s01.md").exists()
 
