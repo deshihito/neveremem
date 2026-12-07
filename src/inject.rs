@@ -1143,7 +1143,11 @@ fn compress_line_shannon(
             continue;
         }
         let has_num = s.bytes().any(|b| b.is_ascii_digit());
-        if !has_num && s.split_whitespace().count() <= 8 && greet_re.is_match(s) {
+        let has_keep = s.split_whitespace().any(|w| {
+            let c = w.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '\'' && ch != '-');
+            is_always_keep(&c.to_ascii_lowercase())
+        });
+        if !has_num && !has_keep && s.split_whitespace().count() <= 4 && greet_re.is_match(s) {
             continue;
         }
         kept.push(s);
