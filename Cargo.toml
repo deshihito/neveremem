@@ -1,11 +1,11 @@
 [package]
-name = "neveremem-rs"
+name = "neveremem"
 version = "0.2.0"
 edition = "2021"
-description = "Deterministic Rust implementation of neveremem matching SPEC.md and Python reference behavior."
+description = "Deterministic Rust implementation of neveremem matching SPEC.md."
 
 [lib]
-name = "neveremem_rs"
+name = "neveremem"
 path = "src/lib.rs"
 
 [[bin]]

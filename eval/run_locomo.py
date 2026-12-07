@@ -28,10 +28,42 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ROOT / "scripts"
-sys.path.insert(0, str(SCRIPTS))
-from frontmatter import dump_entry
-from text_search import estimate_tokens
+
+
+def _resolve_bin():
+    env = os.environ.get("NEVEREMEM_BIN")
+    if env:
+        return env
+    for cand in (
+        ROOT / "target" / "release" / "neveremem",
+        ROOT / "target" / "debug" / "neveremem",
+    ):
+        if cand.exists():
+            return str(cand)
+    return "neveremem"
+
+
+def _dump_entry(fm, body):
+    lines = ["---"]
+    for k, v in fm.items():
+        if isinstance(v, bool):
+            val = "true" if v else "false"
+        elif isinstance(v, list):
+            val = "[" + ", ".join(str(x) for x in v) + "]"
+        else:
+            val = str(v)
+        lines.append(f"{k}: {val}")
+    lines.append("---")
+    lines.append("")
+    return "\n".join(lines) + body.strip() + "\n"
+
+
+def _estimate_tokens(text):
+    if not text:
+        return 0
+    ascii_chars = sum(1 for c in text if ord(c) < 128)
+    non_ascii = len(text) - ascii_chars
+    return max(1, int(ascii_chars / 4.0 + non_ascii * 1.1))
 
 CATEGORIES = ("single-hop", "multi-hop", "temporal", "open-domain", "adversarial")
 FOUR_CATS = ("single-hop", "multi-hop", "temporal", "open-domain")
@@ -105,9 +137,9 @@ def bleu1(prediction, ground_truth):
     return bp * prec
 
 
-def _run_script(script, *args):
+def _run_cmd(subcmd, *args):
     return subprocess.run(
-        [sys.executable, str(SCRIPTS / script), *map(str, args)],
+        [_resolve_bin(), subcmd, *map(str, args)],
         capture_output=True, text=True)
 
 
@@ -120,14 +152,14 @@ def _materialize_repo(spec, tmp_dir):
     for item in spec.get("entries", []):
         fm = {k: v for k, v in item.items() if k != "body"}
         (repo / "entries" / f"{item['id']}.md").write_text(
-            dump_entry(fm, item["body"]), encoding="utf-8")
+            _dump_entry(fm, item["body"]), encoding="utf-8")
     if spec.get("archive"):
         (repo / "archive").mkdir(parents=True)
         for item in spec["archive"]:
             fm = {k: v for k, v in item.items() if k != "body"}
             (repo / "archive" / f"{item['id']}.md").write_text(
-                dump_entry(fm, item["body"]), encoding="utf-8")
-    r = _run_script("build_index.py", repo)
+                _dump_entry(fm, item["body"]), encoding="utf-8")
+    r = _run_cmd("index", repo)
     if r.returncode != 0:
         raise RuntimeError(f"build_index failed: {r.stderr}")
     return repo
@@ -202,9 +234,9 @@ def evaluate_config(repo, spec, inject_flags, driver, args, label):
             cmd_args += ["--today", q.get("today") or spec["today"]]
         if q.get("with"):
             cmd_args += ["--with", q["with"]]
-        r = _run_script("inject.py", *cmd_args)
+        r = _run_cmd("inject", *cmd_args)
         ctx = r.stdout.strip() if r.returncode == 0 else ""
-        toks = estimate_tokens(ctx) if ctx else 0
+        toks = _estimate_tokens(ctx) if ctx else 0
         token_counts.append(toks)
 
         ev = q.get("evidence_substrings", [])

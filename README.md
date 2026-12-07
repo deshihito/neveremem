@@ -35,16 +35,15 @@ LLM に長期記憶を持たせるための構造仕様。
 
 - `SPEC.md` — 構造仕様（保存形式、エントリ型、索引、注入、統合、減衰）
 - `PROMPT.md` — モデルに渡す文面のすべて（読み側の注入形式と書き側の手順）
-- `scripts/` — 機械仕事の参照実装（Python、標準ライブラリのみ）
-  - `build_index.py` — frontmatter から `index.json` と `INDEX.md` を機械生成する（件数・文字数上限での下位索引分割および任意 `parent` による最大 2 段の階層索引に対応）
-  - `validate.py` — 形式の決定的検証（必須フィールド、型、related の実在、重複 id、`parent` / `keywords` 形式、`--check-locked` で核の改変検知）
-  - `inject.py` — 注入テキストの生成（多言語 BM25＋任意 `keywords` の OR 加点 / `--profile roleplay|agent` / `--query` 発話全文 / 決定的 2 段 PRF / `event_date` 時間ブースト / `archive/` フォールバック / `--fatrag` 静的知識統合、frontmatter とラベルは付けない）
-  - `browse.py` — エージェント用途向けの段階的オンデマンド参照 CLI（`ls` 階層索引閲覧 / `search` BM25+`keywords` メタデータ検索 / `get` frontmatter 全剥がし本文取得）
-  - `decay.py` — 減衰と archive 移動（べき等な日付計算、`--defer-distill-days` による蒸留猶予対応）
-  - `find_duplicates.py` — 同一型・同一 subject の重複／矛盾候補ペアを機械列挙する（多言語トークン Jaccard）
-  - `prepare_consolidate.py` — 統合前に会話と関連する既存エントリ候補を全件から決定的に抽出する（`INDEX.md` 溢れ対策）
-  - `consolidate_gate.py` — 統合直後の検証・索引再生成・共起 `related` 自動補完（`--auto-link-related`）・重複検知・失敗時ロールバックを一括実行するゲート
-- `neveremem/` — ホストアプリから直接 `import neveremem` / `python3 -m neveremem` で呼べる薄い Python パッケージ
+- `Cargo.toml` / `src/` — 機械仕事の Rust 実装（単一バイナリ `neveremem`、`cargo build --release` でビルド）
+  - `neveremem index`（`src/build_index.rs`） — frontmatter から `index.json` と `INDEX.md` を機械生成する（件数・文字数上限での下位索引分割および任意 `parent` による最大 2 段の階層索引に対応）
+  - `neveremem validate`（`src/validate.rs`） — 形式の決定的検証（必須フィールド、型、related の実在、重複 id、`parent` / `keywords` 形式、`--check-locked` で核の改変検知）
+  - `neveremem inject`（`src/inject.rs`） — 注入テキストの生成（多言語 BM25＋任意 `keywords` の OR 加点 / `--profile roleplay|agent` / `--query` 発話全文 / 決定的 2 段 PRF / `event_date` 時間ブースト / `archive/` フォールバック / `--fatrag` 静的知識統合、frontmatter とラベルは付けない）
+  - `neveremem ls` / `search` / `get`（`src/browse.rs`） — エージェント用途向けの段階的オンデマンド参照 CLI（階層索引閲覧・BM25+`keywords` メタデータ検索・frontmatter 全剥がし本文取得）
+  - `neveremem decay`（`src/decay.rs`） — 減衰と archive 移動（べき等な日付計算、`--defer-distill-days` による蒸留猶予対応）
+  - `neveremem duplicates`（`src/find_duplicates.rs`） — 同一型・同一 subject の重複／矛盾候補ペアを機械列挙する（多言語トークン Jaccard）
+  - `neveremem prepare`（`src/prepare_consolidate.rs`） — 統合前に会話と関連する既存エントリ候補を全件から決定的に抽出する（`INDEX.md` 溢れ対策）
+  - `neveremem gate`（`src/consolidate_gate.rs`） — 統合直後の検証・索引再生成・共起 `related` 自動補完（`--auto-link-related`）・重複検知・失敗時ロールバックを一括実行するゲート
 - `eval/` — 仕様の検証ベンチマーク（`eval/run_eval.py`：想起・無言及・更新・自己設定言及率、`eval/run_locomo.py`：LoCoMo 形式 token-F1 / BLEU-1・ablation 計測）
 - `multi.md` — 複数想定プロファイル（複数の人がいる場での subject の取り方と
   注入時の audience フィルタ）
@@ -55,11 +54,11 @@ LLM に長期記憶を持たせるための構造仕様。
 - `examples/mini/` — エントリ6件の実例リポジトリ
 - `examples/multi/` — 複数想定の実例（2人のユーザーがいるチャンネルの記憶）
 - `examples/persona/` — ペルソナ向けプロファイルの実例（核の層・気分・関係）
-- `tests/` — スクリプトの end-to-end テスト（`python3 -m pytest tests/ -q`）
+- `tests/` — Rust 単体・仕様テスト（`cargo test`）および CLI end-to-end テスト（`python3 -m pytest tests/ -q`）
 
 統合（書き側）はモデルが `PROMPT.md` の書き側プロンプトでエントリを編集し、
-直後に `build_index.py` と `validate.py` を回して閉じる。判断はモデル、
-機械仕事はスクリプト、という分担である。
+直後に `neveremem index` と `neveremem validate`（または `neveremem gate`）を回して閉じる。判断はモデル、
+機械仕事はバイナリ、という分担である。
 
 ## fatrag との違い
 

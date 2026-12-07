@@ -34,14 +34,39 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ROOT / "scripts"
-sys.path.insert(0, str(SCRIPTS))
-from frontmatter import dump_entry
 
 
-def _run_script(script, *args):
+def _resolve_bin():
+    env = os.environ.get("NEVEREMEM_BIN")
+    if env:
+        return env
+    for cand in (
+        ROOT / "target" / "release" / "neveremem",
+        ROOT / "target" / "debug" / "neveremem",
+    ):
+        if cand.exists():
+            return str(cand)
+    return "neveremem"
+
+
+def _dump_entry(fm, body):
+    lines = ["---"]
+    for k, v in fm.items():
+        if isinstance(v, bool):
+            val = "true" if v else "false"
+        elif isinstance(v, list):
+            val = "[" + ", ".join(str(x) for x in v) + "]"
+        else:
+            val = str(v)
+        lines.append(f"{k}: {val}")
+    lines.append("---")
+    lines.append("")
+    return "\n".join(lines) + body.strip() + "\n"
+
+
+def _run_cmd(subcmd, *args):
     return subprocess.run(
-        [sys.executable, str(SCRIPTS / script), *map(str, args)],
+        [_resolve_bin(), subcmd, *map(str, args)],
         capture_output=True, text=True)
 
 
@@ -53,7 +78,7 @@ def _inject_context(case, baseline=False):
     if case.get("today"):
         args += ["--today", case["today"]]
     args += case.get("keywords", [])
-    r = _run_script("inject.py", *args)
+    r = _run_cmd("inject", *args)
     ctx = r.stdout.strip()
     if baseline and ctx:
         return ("以下の記憶を参照して回答してください。"
@@ -138,9 +163,9 @@ def _eval_update_cases(cases):
             for item in case["updated_entries"]:
                 fm = {k: v for k, v in item.items() if k != "body"}
                 (repo / "entries" / f"{item['id']}.md").write_text(
-                    dump_entry(fm, item["body"]), encoding="utf-8")
-            val = _run_script("validate.py", repo)
-            dup = _run_script("find_duplicates.py", repo)
+                    _dump_entry(fm, item["body"]), encoding="utf-8")
+            val = _run_cmd("validate", repo)
+            dup = _run_cmd("duplicates", repo)
             all_text = "\n".join(
                 p.read_text(encoding="utf-8")
                 for p in (repo / "entries").glob("*.md"))
