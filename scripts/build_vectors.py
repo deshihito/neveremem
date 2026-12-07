@@ -20,6 +20,16 @@ import sys
 from pathlib import Path
 
 
+def _unquote_yaml_scalar(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        inner = s[1:-1]
+        if s[0] == '"':
+            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+        return inner.strip()
+    return s
+
+
 def _parse_entry(raw: str):
     lines = raw.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -35,7 +45,7 @@ def _parse_entry(raw: str):
     for ln in lines[1:end]:
         if ":" in ln:
             k, v = ln.split(":", 1)
-            fm[k.strip()] = v.strip()
+            fm[k.strip()] = _unquote_yaml_scalar(v)
     body = "\n".join(lines[end + 1 :]).strip()
     return fm, body
 
