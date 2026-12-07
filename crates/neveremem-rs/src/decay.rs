@@ -188,7 +188,7 @@ pub fn run(args: &[String]) -> i32 {
         let ttl_expired = match fm.get("ttl_days") {
             Some(v) => {
                 let s = v.to_string_lossy();
-                match crate::frontmatter::parse_unicode_int(&s) {
+                match crate::frontmatter::parse_unicode_uint(&s) {
                     Some(tv) if tv > 0 => age > tv,
                     _ => false,
                 }

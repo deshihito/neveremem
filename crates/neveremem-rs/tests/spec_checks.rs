@@ -1,4 +1,4 @@
-use neveremem_rs::frontmatter::{dump_entry, fm_get_str, parse_entry, parse_unicode_int, FmValue, Frontmatter};
+use neveremem_rs::frontmatter::{dump_entry, fm_get_str, parse_entry, parse_unicode_int, parse_unicode_uint, FmValue, Frontmatter};
 use neveremem_rs::text_search::{
     dialogue_role_target, estimate_tokens, extract_temporal_signals, normalize, temporal_match_boost, tokenize,
 };
@@ -51,6 +51,9 @@ fn unicode_casefold_fullwidth_int_and_safe_temporal_slicing() {
     assert_eq!(normalize("Straße"), normalize("STRASSE"));
     assert_eq!(parse_unicode_int("７"), Some(7));
     assert_eq!(parse_unicode_int(" 14 "), Some(14));
+    assert_eq!(parse_unicode_int("＋7"), None);
+    assert_eq!(parse_unicode_uint("+7"), None);
+    assert_eq!(parse_unicode_uint("７"), Some(7));
     // Must not panic on non-ASCII event_date bytes
     let mut fm = Frontmatter::new();
     fm.insert("event_date".to_string(), FmValue::Str("2026-０４".to_string()));

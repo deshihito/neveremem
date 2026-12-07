@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use regex::Regex;
-use unicode_normalization::UnicodeNormalization;
 
 pub const FIELD_ORDER: &[&str] = &[
     "id", "type", "subject", "parent", "for", "depth", "updated",
@@ -66,13 +65,49 @@ pub fn fm_is_true(fm: &Frontmatter, key: &str) -> bool {
     }
 }
 
+fn ascii_digit_from_unicode(ch: char) -> Option<char> {
+    if ch.is_ascii_digit() {
+        Some(ch)
+    } else if ('\u{FF10}'..='\u{FF19}').contains(&ch) {
+        Some((b'0' + (ch as u32 - 0xFF10) as u8) as char)
+    } else {
+        None
+    }
+}
+
 pub fn parse_unicode_int(s: &str) -> Option<i64> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let normalized: String = trimmed.nfkc().collect();
-    normalized.parse::<i64>().ok()
+    let mut chars = trimmed.chars().peekable();
+    let mut buf = String::with_capacity(trimmed.len());
+    if let Some(&sign @ ('+' | '-')) = chars.peek() {
+        buf.push(sign);
+        chars.next();
+    }
+    let mut has_digit = false;
+    for ch in chars {
+        let d = ascii_digit_from_unicode(ch)?;
+        buf.push(d);
+        has_digit = true;
+    }
+    if !has_digit {
+        return None;
+    }
+    buf.parse::<i64>().ok()
+}
+
+pub fn parse_unicode_uint(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut buf = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        buf.push(ascii_digit_from_unicode(ch)?);
+    }
+    buf.parse::<i64>().ok()
 }
 
 pub fn fm_get_int(fm: &Frontmatter, key: &str, default: i64) -> i64 {
