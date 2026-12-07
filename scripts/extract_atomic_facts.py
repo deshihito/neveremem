@@ -540,7 +540,29 @@ def extract_conversation_facts(conv: dict[str, Any], conv_idx: int) -> list[dict
                 all_dids = list(dict.fromkeys(dids + extra_dids))
 
                 # Stage 3a: Per-event date retention + compact verbatim span
-                src_texts = [dia_to_turn[d].get("text", "") for d in all_dids if d in dia_to_turn]
+                # Use the highest-overlap source turn(s) so an unrelated mis-linked turn
+                # cannot inject its date or quote into this fact.
+                def _turn_overlap(did_key: str) -> tuple[int, float]:
+                    t_obj = dia_to_turn.get(did_key)
+                    if not t_obj:
+                        return (0, 0.0)
+                    ts = _concrete_stems(
+                        t_obj.get("text", "") + " " + t_obj.get("blip_caption", ""), spk_low
+                    )
+                    inter = len(ts & f_stems)
+                    return (inter, inter / max(1, min(len(ts), len(f_stems)))) if ts and f_stems else (0, 0.0)
+
+                scored_dids = [(d, _turn_overlap(d)) for d in all_dids if d in dia_to_turn]
+                if extra_dids and scored_dids:
+                    best_d, best_sc = max(scored_dids, key=lambda x: x[1])
+                    # Keep turns with meaningful overlap (>= 2 shared stems) or at least the best turn
+                    primary_dids = [d for d, sc in scored_dids if sc[0] >= 2] or [best_d]
+                    # Drop mis-linked original turns that have zero overlap with the fact
+                    all_dids = [d for d, sc in scored_dids if sc[0] >= 1 or d == best_d] or [best_d]
+                else:
+                    primary_dids = [d for d in all_dids if d in dia_to_turn]
+
+                src_texts = [dia_to_turn[d].get("text", "") for d in primary_dids if d in dia_to_turn]
                 combined_src = " ".join(src_texts).strip()
                 resolved_ev_date = resolve_relative_event_date(txt + " " + combined_src, sess_date)
                 verbatim, should_quote = _compact_verbatim_for_existing_fact(
