@@ -884,6 +884,112 @@ def test_inject_hybrid_rrf_recovers_zero_lexical_overlap_and_gracefully_falls_ba
     assert "clay" in r_cmd.stdout or "heated pool" in r_cmd.stdout
 
 
+def test_inject_hybrid_edge_cases_stale_hash_budget_cap_match_all_and_quoted_meta(tmp_path):
+    """Regression tests for PR #20 review findings:
+    1) Stale index.vectors.json hashes skip edited entries instead of mapping shifted line numbers.
+    2) Dense-only long single-paragraph entry respects --max-tokens budget.
+    3) --match all with positional keywords is not bypassed by --hybrid.
+    4) scripts/build_vectors.py unquotes YAML frontmatter status/id scalars.
+    """
+    import hashlib
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import build_vectors as bv
+
+    # 4) Quoted YAML frontmatter scalar unquoting
+    fm, body = bv._parse_entry('---\nid: "ep-quoted"\nstatus: "active"\n---\nHello world\n')
+    assert fm["id"] == "ep-quoted"
+    assert fm["status"] == "active"
+    assert body == "Hello world"
+
+    repo = tmp_path / "mem-hyb-edge"
+    long_para = " ".join(f"unmatchedword{i}" for i in range(600))
+    _write_entry(
+        repo,
+        "ep-long",
+        etype="episode",
+        subject="shared",
+        updated="2023-06-01",
+        body=long_para,
+    )
+    _write_entry(
+        repo,
+        "ep-edited",
+        etype="episode",
+        subject="shared",
+        updated="2023-06-02",
+        body="Line A updated\nLine B secret",
+    )
+    _write_entry(
+        repo,
+        "ep-match-all",
+        etype="episode",
+        subject="shared",
+        updated="2023-06-03",
+        body="alpha beta target",
+    )
+    run_script("build_index.py", repo)
+
+    old_hash = hashlib.sha256(b"Deleted line 0\nLine A updated\nLine B secret").hexdigest()[:16]
+    sidecar = {
+        "model": "synthetic-4d",
+        "dim": 4,
+        "hashes": {
+            "ep-edited": old_hash,  # stale hash!
+        },
+        "entries": {
+            "ep-long": [1.0, 0.0, 0.0, 0.0],
+            "ep-edited": [0.0, 1.0, 0.0, 0.0],
+            "ep-match-all": [0.0, 0.0, 1.0, 0.0],
+        },
+        "lines": {
+            "ep-edited#1": [0.0, 1.0, 0.0, 0.0],
+        },
+    }
+    (repo / "index.vectors.json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+    # 1) Stale hash prevents ep-edited from being returned via stale vector (0 matches -> rc 1 or 0)
+    r_stale = run_script(
+        "inject.py", repo,
+        "--profile", "agent",
+        "--query", "unrelated query xyz",
+        "--max-tokens", "200",
+        "--hybrid",
+        "--query-vec", "[0.0, 1.0, 0.0, 0.0]",
+    )
+    assert r_stale.returncode in (0, 1), r_stale.stderr
+    assert "Line B secret" not in r_stale.stdout
+
+    # 2) Long single-paragraph dense-only entry is capped <= max_tokens
+    r_long = run_script(
+        "inject.py", repo,
+        "--profile", "agent",
+        "--query", "semantic query with no lexical overlap",
+        "--max-tokens", "120",
+        "--hybrid",
+        "--query-vec", "[1.0, 0.0, 0.0, 0.0]",
+    )
+    assert r_long.returncode == 0, r_long.stderr
+    assert "unmatchedword0" in r_long.stdout
+    est_toks = (len(r_long.stdout) + 3) // 4
+    assert est_toks <= 130, f"expected <= 130 tokens, got {est_toks}"
+
+    # 3) --match all with positional keywords excludes entries missing any keyword
+    r_all = run_script(
+        "inject.py", repo,
+        "--profile", "agent",
+        "--match", "all",
+        "--hybrid",
+        "--query-vec", "[1.0, 0.0, 0.0, 0.0]",
+        "alpha", "beta",
+    )
+    assert r_all.returncode == 0, r_all.stderr
+    assert "alpha beta target" in r_all.stdout
+    assert "unmatchedword0" not in r_all.stdout
+
+
+
 
 
 

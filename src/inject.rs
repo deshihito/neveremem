@@ -1424,6 +1424,27 @@ fn load_query_vec(query_vec_arg: Option<&str>, embed_cmd: Option<&str>, raw_quer
     None
 }
 
+fn truncate_to_token_budget(text: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 || estimate_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    // estimate_tokens uses ceil(chars / 4) (or len/4), keep <= max_tokens * 4 - 4 chars safely
+    let max_chars = max_tokens.saturating_mul(4).saturating_sub(4).max(1);
+    let mut end_byte = text.len();
+    for (ci, (bi, _)) in text.char_indices().enumerate() {
+        if ci >= max_chars {
+            end_byte = bi;
+            break;
+        }
+    }
+    let slice = &text[..end_byte];
+    let trimmed = match slice.rfind(char::is_whitespace) {
+        Some(pos) if pos > slice.len() / 2 => slice[..pos].trim_end(),
+        _ => slice.trim_end(),
+    };
+    format!("{}...", trimmed)
+}
+
 fn body_lines_fingerprint(body: &str) -> String {
     let norm = body
         .lines()
@@ -3122,6 +3143,19 @@ pub fn run(args: &[String]) -> i32 {
                                 );
                                 render_bodies.insert(e.id.clone(), packed);
                             }
+                        }
+                    }
+                }
+            }
+
+            if hybrid_ctx.is_some() && cfg.max_tokens > 0 {
+                // Ensure dense-only long single-paragraph matches cannot exceed --max-tokens
+                let cap_tok = cfg.max_tokens.saturating_sub(24).max(1);
+                for e in direct.iter().take(cfg.max_related) {
+                    if let Some(b) = render_bodies.get(&e.id) {
+                        if estimate_tokens(b) > cap_tok {
+                            let clipped = truncate_to_token_budget(b, cap_tok);
+                            render_bodies.insert(e.id.clone(), clipped);
                         }
                     }
                 }
