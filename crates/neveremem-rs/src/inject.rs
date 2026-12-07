@@ -1,0 +1,1628 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use regex::Regex;
+use serde_json::Value;
+
+use crate::frontmatter::{fm_get_list, fm_get_str, parse_entry, FmValue, Frontmatter};
+use crate::text_search::{
+    assistant_turn_re, bipartite_ppr_scores, bm25_scores, dialogue_role_target, estimate_tokens,
+    extract_entities, extract_temporal_signals, fuzzy_recover_tokens, jp_stop_bigrams, normalize,
+    pack_focused_passages, speaker_alignment_score, split_passages, split_query_clauses,
+    temporal_match_boost, tokenize, user_turn_re, TemporalSignals,
+};
+use crate::util::{sorted_md_files, SimpleDate};
+
+pub const MAX_RELATED: usize = 10;
+pub const MAX_INTENTIONS: usize = 5;
+pub const MAX_PINNED: usize = 5;
+pub const MAX_CORE: usize = 10;
+
+fn punct_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\s。、．，,.!！?？「」『』（）()\[\]\-—・:/]+").unwrap())
+}
+
+fn content_char_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\u{4e00}-\u{9fff}\u{30a0}-\u{30ff}A-Za-z0-9]").unwrap())
+}
+
+fn alnum_tok_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[a-z0-9_]{2,}").unwrap())
+}
+
+fn depth_rank(depth: &str) -> usize {
+    match depth {
+        "surface" => 0,
+        "settled" => 1,
+        "core" => 2,
+        _ => 0,
+    }
+}
+
+fn classification_rank(cls: &str) -> Option<usize> {
+    match cls {
+        "public" => Some(0),
+        "internal" => Some(1),
+        "confidential" => Some(2),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EntryMeta {
+    pub id: String,
+    pub file: String,
+    pub etype: String,
+    pub subject: String,
+    pub parent: String,
+    pub for_field: String,
+    pub depth: String,
+    pub pin: bool,
+    pub ttl_days: Option<i64>,
+    pub updated: String,
+    pub event_date: String,
+    pub salience: i64,
+    pub status: String,
+    pub keywords: Vec<String>,
+    pub related: Vec<String>,
+    pub summary: String,
+}
+
+impl EntryMeta {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let id = v.get("id")?.as_str()?.to_string();
+        let file = v.get("file").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let etype = v.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let subject = v.get("subject").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let parent = v.get("parent").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let for_field = v.get("for").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let depth = v.get("depth").and_then(|x| x.as_str()).unwrap_or("surface").to_string();
+        let pin = v.get("pin").and_then(|x| x.as_bool()).unwrap_or(false);
+        let ttl_days = v.get("ttl_days").and_then(|x| x.as_i64());
+        let updated = v.get("updated").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let event_date = v.get("event_date").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let salience = v.get("salience").and_then(|x| x.as_i64()).unwrap_or(1);
+        let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("active").to_string();
+        let keywords = v
+            .get("keywords")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|i| i.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let related = v
+            .get("related")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|i| i.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let summary = v.get("summary").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        Some(Self {
+            id, file, etype, subject, parent, for_field, depth, pin, ttl_days,
+            updated, event_date, salience, status, keywords, related, summary,
+        })
+    }
+
+    pub fn to_fm_for_temporal(&self) -> Frontmatter {
+        let mut fm = Frontmatter::new();
+        if !self.event_date.is_empty() {
+            fm.insert("event_date".to_string(), FmValue::Str(self.event_date.clone()));
+        }
+        fm
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProfileCfg {
+    scoring: String,
+    depth_mode: String,
+    settled_factor: f64,
+    prf: bool,
+    temporal_boost: bool,
+    archive_fallback: bool,
+    hops: usize,
+    min_score: f64,
+    max_tokens: usize,
+    max_related: usize,
+    neighbor_reserve: usize,
+    passage_packing: bool,
+    submodular: bool,
+    fuzzy_recovery: bool,
+    speaker_align: bool,
+    ppr: bool,
+}
+
+impl ProfileCfg {
+    fn for_profile(name: &str) -> Self {
+        if name == "agent" {
+            Self {
+                scoring: "bm25".to_string(),
+                depth_mode: "soft".to_string(),
+                settled_factor: 0.98,
+                prf: true,
+                temporal_boost: true,
+                archive_fallback: true,
+                hops: 2,
+                min_score: 0.5,
+                max_tokens: 2500,
+                max_related: 20,
+                neighbor_reserve: 5,
+                passage_packing: true,
+                submodular: false,
+                fuzzy_recovery: true,
+                speaker_align: true,
+                ppr: true,
+            }
+        } else {
+            Self {
+                scoring: "bm25".to_string(),
+                depth_mode: "soft".to_string(),
+                settled_factor: 0.90,
+                prf: false,
+                temporal_boost: true,
+                archive_fallback: false,
+                hops: 1,
+                min_score: 0.0,
+                max_tokens: 0,
+                max_related: MAX_RELATED,
+                neighbor_reserve: 3,
+                passage_packing: false,
+                submodular: false,
+                fuzzy_recovery: true,
+                speaker_align: true,
+                ppr: false,
+            }
+        }
+    }
+}
+
+fn query_grams(text: &str) -> HashSet<String> {
+    let norm = normalize(text);
+    let compact = punct_re().replace_all(&norm, "");
+    let chars: Vec<char> = compact.chars().collect();
+    let jp_sw = jp_stop_bigrams();
+    let mut grams = HashSet::new();
+    if chars.len() >= 2 {
+        for i in 0..chars.len() - 1 {
+            let mut g = String::with_capacity(6);
+            g.push(chars[i]);
+            g.push(chars[i + 1]);
+            if !jp_sw.contains(g.as_str()) {
+                grams.insert(g);
+            }
+        }
+    }
+    for m in alnum_tok_re().find_iter(&norm) {
+        grams.insert(m.as_str().to_string());
+    }
+    grams
+}
+
+fn subject_tokens(subject: &str) -> HashSet<String> {
+    if subject.is_empty() || matches!(subject, "self" | "shared" | "counterpart") {
+        return HashSet::new();
+    }
+    let mut tokens = HashSet::new();
+    if let Some(rest) = subject.strip_prefix("rel:") {
+        for party in rest.split('|') {
+            if !party.is_empty() && party != "self" {
+                tokens.insert(normalize(party));
+                let tail = party.split_once(':').map(|(_, b)| b).unwrap_or(party);
+                tokens.insert(normalize(tail));
+            }
+        }
+        return tokens;
+    }
+    tokens.insert(normalize(subject));
+    let tail = subject.split_once(':').map(|(_, b)| b).unwrap_or(subject);
+    tokens.insert(normalize(tail));
+    tokens
+}
+
+fn mentioned(tokens: &HashSet<String>, terms: &[String], query_norm: &str) -> bool {
+    if terms.iter().any(|t| tokens.contains(t)) {
+        return true;
+    }
+    if !query_norm.is_empty() {
+        return tokens.iter().any(|tok| !tok.is_empty() && query_norm.contains(tok.as_str()));
+    }
+    false
+}
+
+fn eligible(entry: &EntryMeta, interlocutor: Option<&str>, terms: &[String], query_norm: &str) -> bool {
+    let inter = match interlocutor {
+        Some(s) => s,
+        None => return true,
+    };
+    let subject = entry.subject.as_str();
+    if subject == inter || subject == "shared" {
+        return true;
+    }
+    if subject == "self" {
+        return entry.for_field.is_empty() || entry.for_field == inter;
+    }
+    if let Some(rest) = subject.strip_prefix("rel:") {
+        if rest.split('|').any(|p| p == inter) {
+            return true;
+        }
+        return mentioned(&subject_tokens(subject), terms, query_norm);
+    }
+    mentioned(&subject_tokens(subject), terms, query_norm)
+}
+
+fn expired(entry: &EntryMeta, today: SimpleDate) -> bool {
+    let ttl = match entry.ttl_days {
+        Some(t) => t,
+        None => return false,
+    };
+    let updated = match SimpleDate::from_iso(&entry.updated) {
+        Some(d) => d,
+        None => return false,
+    };
+    today.diff_days(updated) > ttl
+}
+
+fn fuse_core(texts: &[String]) -> String {
+    if texts.is_empty() {
+        return String::new();
+    }
+    let mut out = texts[0].clone();
+    for part in &texts[1..] {
+        let ends_cjk = matches!(out.chars().last(), Some('。' | '！' | '？' | '」' | '』' | '）' | '、'));
+        if !ends_cjk {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+fn term_hits(entry: &EntryMeta, body: &str, terms: &[String]) -> usize {
+    let norm_body = normalize(body);
+    let subj_toks = subject_tokens(&entry.subject);
+    let kws: Vec<String> = entry.keywords.iter().filter(|k| !k.is_empty()).map(|k| normalize(k)).collect();
+    terms
+        .iter()
+        .filter(|t| {
+            norm_body.contains(t.as_str())
+                || subj_toks.contains(t.as_str())
+                || kws.iter().any(|kw| kw.contains(t.as_str()))
+        })
+        .count()
+}
+
+fn has_content_gram(grams: &HashSet<&String>) -> bool {
+    grams.iter().any(|g| content_char_re().is_match(g))
+}
+
+fn score_by_query_legacy(
+    entries: &[EntryMeta],
+    bodies: &HashMap<String, String>,
+    query_norm: &str,
+    q_grams: &HashSet<String>,
+) -> HashMap<String, f64> {
+    let mut doc_grams: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut df: HashMap<String, usize> = HashMap::new();
+    for e in entries {
+        let g = query_grams(&bodies[&e.id]);
+        for gr in &g {
+            *df.entry(gr.clone()).or_insert(0) += 1;
+        }
+        doc_grams.insert(e.id.as_str(), g);
+    }
+    let n_docs = entries.len().max(1) as f64;
+    let mut scored = HashMap::new();
+    for e in entries {
+        let dg = &doc_grams[e.id.as_str()];
+        let overlap: HashSet<&String> = q_grams.intersection(dg).collect();
+        let subj_hit = subject_tokens(&e.subject)
+            .iter()
+            .any(|tok| !tok.is_empty() && query_norm.contains(tok.as_str()));
+        if overlap.len() < 2 && !has_content_gram(&overlap) && !subj_hit {
+            continue;
+        }
+        let mut idf_sum: f64 = overlap
+            .iter()
+            .map(|g| ((n_docs + 1.0) / ((*df.get(*g).unwrap_or(&0) as f64) + 1.0)).ln() + 1.0)
+            .sum();
+        if subj_hit {
+            idf_sum += 2.0;
+        }
+        scored.insert(e.id.clone(), idf_sum);
+    }
+    scored
+}
+
+pub struct Bm25Details {
+    pub passage_scores_by_entry: HashMap<String, HashMap<usize, f64>>,
+    pub best_passage_tokens: HashMap<String, HashSet<String>>,
+    pub effective_q_set: HashSet<String>,
+    pub df: HashMap<String, usize>,
+    pub n_docs: usize,
+    pub clause_scores: Vec<HashMap<String, f64>>,
+}
+
+pub fn score_by_query_bm25(
+    entries: &[EntryMeta],
+    bodies: &HashMap<String, String>,
+    raw_query: &str,
+    query_norm: &str,
+    use_prf: bool,
+    use_temporal: bool,
+) -> (HashMap<String, f64>, Option<TemporalSignals>) {
+    let (scores, ts, _) = score_by_query_bm25_detailed(
+        entries, bodies, raw_query, query_norm,
+        use_prf, use_temporal, true, true, use_prf,
+    );
+    (scores, ts)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn score_by_query_bm25_detailed(
+    entries: &[EntryMeta],
+    bodies: &HashMap<String, String>,
+    raw_query: &str,
+    query_norm: &str,
+    use_prf: bool,
+    use_temporal: bool,
+    use_fuzzy: bool,
+    use_speaker_align: bool,
+    use_ppr: bool,
+) -> (HashMap<String, f64>, Option<TemporalSignals>, Bm25Details) {
+    let query_tokens = tokenize(raw_query);
+    let q_set: HashSet<String> = query_tokens.iter().cloned().collect();
+    let mut doc_tokens: HashMap<String, Vec<String>> = HashMap::with_capacity(entries.len());
+    let mut kw_tokens: HashMap<String, Vec<String>> = HashMap::with_capacity(entries.len());
+    let mut passage_tokens_str: HashMap<String, Vec<String>> = HashMap::new();
+    let mut passage_tokens_key: HashMap<(String, usize), Vec<String>> = HashMap::new();
+    let mut passage_texts: HashMap<(String, usize), String> = HashMap::new();
+    let mut passage_owner_str: HashMap<String, (String, usize)> = HashMap::new();
+    let mut passage_owner_key: HashMap<(String, usize), String> = HashMap::new();
+    let mut has_extra_kw = false;
+
+    for e in entries {
+        let eid = &e.id;
+        let mut subj_vec: Vec<String> = subject_tokens(&e.subject).into_iter().collect();
+        subj_vec.sort();
+        let subj_extra = subj_vec.join(" ");
+        let body_toks = tokenize(&format!("{} {} {}", bodies[eid], subj_extra, e.event_date));
+        for (idx, ptxt) in split_passages(&bodies[eid], 4, 2, 900).into_iter().enumerate() {
+            let pid_str = format!("{}#{}", eid, idx);
+            let ptoks = tokenize(&ptxt);
+            passage_tokens_str.insert(pid_str.clone(), ptoks.clone());
+            passage_tokens_key.insert((eid.clone(), idx), ptoks);
+            passage_texts.insert((eid.clone(), idx), ptxt);
+            passage_owner_str.insert(pid_str, (eid.clone(), idx));
+            passage_owner_key.insert((eid.clone(), idx), eid.clone());
+        }
+        if !e.keywords.is_empty() {
+            let body_set: HashSet<&String> = body_toks.iter().collect();
+            let extra: Vec<String> = tokenize(&e.keywords.join(" "))
+                .into_iter()
+                .filter(|t| !body_set.contains(t))
+                .collect();
+            if !extra.is_empty() {
+                has_extra_kw = true;
+            }
+            kw_tokens.insert(eid.clone(), extra);
+        } else {
+            kw_tokens.insert(eid.clone(), Vec::new());
+        }
+        doc_tokens.insert(eid.clone(), body_toks);
+    }
+
+    let n_docs = entries.len().max(1);
+    let mut df: HashMap<String, usize> = HashMap::new();
+    for toks in doc_tokens.values() {
+        let uniq: HashSet<&String> = toks.iter().collect();
+        for t in uniq {
+            *df.entry(t.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut fuzzy_tokens: Vec<String> = Vec::new();
+    if use_fuzzy && !query_tokens.is_empty() && !df.is_empty() {
+        let vocab: HashSet<String> = df.keys().cloned().collect();
+        let recovered = fuzzy_recover_tokens(&query_tokens, &vocab, 2, 0.45);
+        let mut vals: Vec<String> = recovered.into_values().collect();
+        vals.sort();
+        fuzzy_tokens = vals;
+    }
+
+    let mut effective_q_set = q_set.clone();
+    for ft in &fuzzy_tokens {
+        effective_q_set.insert(ft.clone());
+    }
+
+    let mut scores = bm25_scores(&query_tokens, &doc_tokens, 1.5, 0.45);
+    if !fuzzy_tokens.is_empty() {
+        for (eid, fsc) in bm25_scores(&fuzzy_tokens, &doc_tokens, 1.5, 0.45) {
+            *scores.entry(eid).or_insert(0.0) += 0.75 * fsc;
+        }
+    }
+
+    let mut passage_scores_by_entry: HashMap<String, HashMap<usize, f64>> = HashMap::new();
+    let mut best_passage_pid: HashMap<String, (String, usize)> = HashMap::new();
+    let mut p_scores_key: HashMap<(String, usize), f64> = HashMap::new();
+
+    if !passage_tokens_str.is_empty() {
+        let mut p_scores_str = bm25_scores(&query_tokens, &passage_tokens_str, 1.2, 0.35);
+        if !fuzzy_tokens.is_empty() {
+            for (pid, fsc) in bm25_scores(&fuzzy_tokens, &passage_tokens_str, 1.2, 0.35) {
+                *p_scores_str.entry(pid).or_insert(0.0) += 0.75 * fsc;
+            }
+        }
+        let mut best_p: HashMap<String, f64> = HashMap::new();
+        for (pid_str, psc) in &p_scores_str {
+            let (eid, pidx) = &passage_owner_str[pid_str];
+            p_scores_key.insert((eid.clone(), *pidx), *psc);
+            *passage_scores_by_entry
+                .entry(eid.clone())
+                .or_default()
+                .entry(*pidx)
+                .or_insert(0.0) += *psc;
+            let cur = best_p.get(eid).copied().unwrap_or(0.0);
+            let is_better = *psc > cur
+                || (*psc == cur
+                    && *psc > 0.0
+                    && best_passage_pid
+                        .get(eid)
+                        .map(|(_, prev_idx)| *pidx < *prev_idx)
+                        .unwrap_or(true));
+            if is_better {
+                best_p.insert(eid.clone(), *psc);
+                best_passage_pid.insert(eid.clone(), (eid.clone(), *pidx));
+            }
+        }
+        for (eid, bsc) in best_p {
+            *scores.entry(eid).or_insert(0.0) += 0.60 * bsc;
+        }
+    }
+
+    if effective_q_set.len() >= 2 && !passage_tokens_key.is_empty() {
+        let q_idf: HashMap<&String, f64> = effective_q_set
+            .iter()
+            .map(|qt| {
+                let d = *df.get(qt).unwrap_or(&0) as f64;
+                (qt, (((n_docs as f64) - d + 0.5) / (d + 0.5) + 1.0).ln())
+            })
+            .collect();
+        let mut best_cooc: HashMap<String, f64> = HashMap::new();
+        for ((eid, pidx), ptoks) in &passage_tokens_key {
+            let p_set: HashSet<&String> = ptoks.iter().collect();
+            let mut matched_cnt = 0usize;
+            let mut idf_sum = 0.0;
+            for qt in &effective_q_set {
+                if p_set.contains(qt) {
+                    matched_cnt += 1;
+                    idf_sum += q_idf[qt];
+                }
+            }
+            if matched_cnt >= 2 {
+                let val = idf_sum * ((matched_cnt as f64) / (effective_q_set.len() as f64));
+                *passage_scores_by_entry
+                    .entry(eid.clone())
+                    .or_default()
+                    .entry(*pidx)
+                    .or_insert(0.0) += 0.25 * val;
+                let cur = best_cooc.entry(eid.clone()).or_insert(0.0);
+                if val > *cur {
+                    *cur = val;
+                }
+            }
+        }
+        for (eid, csc) in best_cooc {
+            *scores.entry(eid).or_insert(0.0) += 0.15 * csc;
+        }
+    }
+
+    if has_extra_kw {
+        for (eid, ksc) in bm25_scores(&query_tokens, &kw_tokens, 1.2, 0.25) {
+            *scores.entry(eid).or_insert(0.0) += 0.25 * ksc;
+        }
+    }
+
+    let query_entities = extract_entities(raw_query);
+    let temporal_signals = if use_temporal {
+        Some(extract_temporal_signals(raw_query))
+    } else {
+        None
+    };
+
+    if use_speaker_align && !query_entities.is_empty() && !passage_texts.is_empty() {
+        let content_toks: HashSet<String> = effective_q_set.difference(&query_entities).cloned().collect();
+        let mut best_sp: HashMap<String, f64> = HashMap::new();
+        for ((eid, pidx), ptxt) in &passage_texts {
+            if !ptxt.contains(':') {
+                continue;
+            }
+            let sp_sc = speaker_alignment_score(ptxt, &query_entities, &content_toks);
+            if sp_sc > 0.0 {
+                *passage_scores_by_entry
+                    .entry(eid.clone())
+                    .or_default()
+                    .entry(*pidx)
+                    .or_insert(0.0) += 0.40 * sp_sc;
+                let cur = best_sp.entry(eid.clone()).or_insert(0.0);
+                if sp_sc > *cur {
+                    *cur = sp_sc;
+                }
+            }
+        }
+        for (eid, ssc) in best_sp {
+            if let Some(sc) = scores.get_mut(&eid) {
+                *sc += 0.45 * ssc;
+            }
+        }
+    }
+
+    if use_speaker_align && !passage_texts.is_empty() {
+        match dialogue_role_target(raw_query) {
+            Some("user") => {
+                for ((eid, pidx), ptxt) in &passage_texts {
+                    if user_turn_re().is_match(ptxt) {
+                        let entry_map = passage_scores_by_entry.entry(eid.clone()).or_default();
+                        let cur = entry_map.get(pidx).copied().unwrap_or(0.0);
+                        entry_map.insert(*pidx, cur * 1.9 + 0.35);
+                    }
+                }
+            }
+            Some("assistant") => {
+                for ((eid, pidx), ptxt) in &passage_texts {
+                    if assistant_turn_re().is_match(ptxt) {
+                        if let Some(by_idx) = passage_scores_by_entry.get_mut(eid) {
+                            if let Some(v) = by_idx.get_mut(pidx) {
+                                if *v > 0.0 {
+                                    *v *= 1.45;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for e in entries {
+        let eid = &e.id;
+        let subj_hit = subject_tokens(&e.subject)
+            .iter()
+            .any(|tok| !tok.is_empty() && query_norm.contains(tok.as_str()));
+        if subj_hit {
+            *scores.entry(eid.clone()).or_insert(0.0) += 2.0;
+        }
+        if !query_entities.is_empty() {
+            let body_norm = normalize(&bodies[eid]);
+            let ent_hits = query_entities.iter().filter(|ent| body_norm.contains(ent.as_str())).count();
+            if ent_hits > 0 {
+                *scores.entry(eid.clone()).or_insert(0.0) += (ent_hits as f64) * 1.2;
+            }
+        }
+        if let Some(ref ts) = temporal_signals {
+            if scores.contains_key(eid) {
+                let fm = e.to_fm_for_temporal();
+                let t_boost = temporal_match_boost(&fm, &bodies[eid], ts);
+                if t_boost > 0.0 {
+                    *scores.get_mut(eid).unwrap() += t_boost;
+                }
+            }
+        }
+    }
+
+    if use_ppr && !p_scores_key.is_empty() {
+        let (ppr_map, passage_ppr) = bipartite_ppr_scores(
+            &p_scores_key,
+            &passage_tokens_key,
+            &passage_owner_key,
+            &df,
+            n_docs,
+            &effective_q_set,
+            4,
+            12,
+        );
+        for (eid, ppr_sc) in ppr_map {
+            *scores.entry(eid).or_insert(0.0) += 1.15 * ppr_sc;
+        }
+        for ((eid, pidx), pval) in passage_ppr {
+            *passage_scores_by_entry
+                .entry(eid)
+                .or_default()
+                .entry(pidx)
+                .or_insert(0.0) += 0.90 * pval;
+        }
+    }
+
+    if use_prf && !scores.is_empty() {
+        let mut top_ids: Vec<(String, f64)> = scores.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        top_ids.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        top_ids.truncate(2);
+        let mut cand_weights: BTreeMap<String, f64> = BTreeMap::new();
+        let max_df_f = ((n_docs as f64) * 0.35).max(2.0);
+        for (rank_idx, (tid, _)) in top_ids.iter().enumerate() {
+            let decay_w = 1.0 / ((rank_idx + 1) as f64);
+            let src_toks: &[String] = match best_passage_pid.get(tid).and_then(|pid| passage_tokens_key.get(pid)) {
+                Some(t) if !t.is_empty() => t.as_slice(),
+                _ => doc_tokens[tid].as_slice(),
+            };
+            let uniq: HashSet<&String> = src_toks.iter().collect();
+            for tok in uniq {
+                if effective_q_set.contains(tok) {
+                    continue;
+                }
+                let d_freq = *df.get(tok).unwrap_or(&1) as f64;
+                if d_freq > max_df_f {
+                    continue;
+                }
+                let idf = (((n_docs as f64) - d_freq + 0.5) / (d_freq + 0.5) + 1.0).ln();
+                *cand_weights.entry(tok.clone()).or_insert(0.0) += idf * decay_w;
+            }
+        }
+        let mut cw_vec: Vec<(String, f64)> = cand_weights.into_iter().collect();
+        cw_vec.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let expansion_tokens: Vec<String> = cw_vec.into_iter().take(8).map(|(t, _)| t).collect();
+        if !expansion_tokens.is_empty() {
+            for (eid, psc) in bm25_scores(&expansion_tokens, &doc_tokens, 1.5, 0.45) {
+                *scores.entry(eid).or_insert(0.0) += 0.50 * psc;
+            }
+        }
+    }
+
+    let mut clause_scores: Vec<HashMap<String, f64>> = Vec::new();
+    let clauses = split_query_clauses(raw_query);
+    if !clauses.is_empty() && !passage_tokens_str.is_empty() {
+        for c_toks in clauses {
+            let c_p = bm25_scores(&c_toks, &passage_tokens_str, 1.2, 0.35);
+            let mut c_best: HashMap<String, f64> = HashMap::new();
+            for (pid_str, psc) in c_p {
+                let (eid, _) = &passage_owner_str[&pid_str];
+                let cur = c_best.entry(eid.clone()).or_insert(0.0);
+                if psc > *cur {
+                    *cur = psc;
+                }
+            }
+            if !c_best.is_empty() {
+                clause_scores.push(c_best);
+            }
+        }
+    }
+
+    let mut best_passage_tokens: HashMap<String, HashSet<String>> = HashMap::new();
+    for eid in scores.keys() {
+        if let Some(pid) = best_passage_pid.get(eid) {
+            if let Some(pt) = passage_tokens_key.get(pid) {
+                best_passage_tokens.insert(eid.clone(), pt.iter().cloned().collect());
+                continue;
+            }
+        }
+        let dt = doc_tokens.get(eid).cloned().unwrap_or_default();
+        best_passage_tokens.insert(eid.clone(), dt.into_iter().collect());
+    }
+
+    let details = Bm25Details {
+        passage_scores_by_entry,
+        best_passage_tokens,
+        effective_q_set,
+        df,
+        n_docs,
+        clause_scores,
+    };
+    (scores, temporal_signals, details)
+}
+
+fn submodular_rerank(
+    scored_pairs: &[(f64, EntryMeta)],
+    details: &Bm25Details,
+    max_select: usize,
+) -> Vec<EntryMeta> {
+    if scored_pairs.len() <= 2 || details.effective_q_set.is_empty() {
+        return scored_pairs.iter().map(|(_, e)| e.clone()).collect();
+    }
+    let q_set = &details.effective_q_set;
+    let df = &details.df;
+    let n_docs = details.n_docs.max(1);
+    let q_idf: HashMap<&String, f64> = q_set
+        .iter()
+        .map(|t| {
+            let d = *df.get(t).unwrap_or(&0) as f64;
+            (t, (((n_docs as f64) - d + 0.5) / (d + 0.5) + 1.0).ln())
+        })
+        .collect();
+    let rare_cutoff = (((n_docs as f64) * 0.35) as usize).max(2);
+
+    let pool_limit = scored_pairs.len().min((max_select * 2).max(15));
+    let mut candidates: Vec<(f64, EntryMeta)> = scored_pairs[..pool_limit].to_vec();
+    let tail: Vec<EntryMeta> = scored_pairs[pool_limit..].iter().map(|(_, e)| e.clone()).collect();
+
+    let mut remaining_w: HashMap<&String, f64> = q_set.iter().map(|t| (t, 1.0)).collect();
+    let mut selected_rare: HashSet<String> = HashSet::new();
+    let mut clause_covered: Vec<bool> = vec![false; details.clause_scores.len()];
+    let mut clause_top: Vec<HashMap<String, f64>> = Vec::with_capacity(details.clause_scores.len());
+    for c_map in &details.clause_scores {
+        let mut items: Vec<(String, f64)> = c_map.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        items.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        items.truncate(3);
+        clause_top.push(items.into_iter().collect());
+    }
+
+    let mut chosen: Vec<EntryMeta> = Vec::new();
+    let (_, first_e) = candidates.remove(0);
+    if let Some(f_toks) = details.best_passage_tokens.get(&first_e.id) {
+        for t in q_set {
+            if f_toks.contains(t) {
+                *remaining_w.get_mut(t).unwrap() *= 0.35;
+            }
+        }
+        for t in f_toks {
+            if *df.get(t).unwrap_or(&n_docs) <= rare_cutoff {
+                selected_rare.insert(t.clone());
+            }
+        }
+    }
+    for (ci, ctop) in clause_top.iter().enumerate() {
+        if ctop.contains_key(&first_e.id) {
+            clause_covered[ci] = true;
+        }
+    }
+    chosen.push(first_e);
+
+    let k_target = max_select.min(candidates.len() + 1);
+    while !candidates.is_empty() && chosen.len() < k_target {
+        let mut best_idx = 0usize;
+        let mut best_gain = -1e9f64;
+        for (idx, (base_sc, cand_e)) in candidates.iter().enumerate() {
+            let cid = &cand_e.id;
+            let ptoks = details.best_passage_tokens.get(cid);
+            let mut uncovered_gain = 0.0;
+            let mut overlap = 0.0;
+            if let Some(pt) = ptoks {
+                for t in q_set {
+                    if pt.contains(t) {
+                        uncovered_gain += q_idf[t] * remaining_w[t];
+                    }
+                }
+                let cand_rare: Vec<&String> = pt
+                    .iter()
+                    .filter(|t| *df.get(*t).unwrap_or(&n_docs) <= rare_cutoff)
+                    .collect();
+                if !cand_rare.is_empty() && !selected_rare.is_empty() {
+                    let inter = cand_rare.iter().filter(|t| selected_rare.contains(**t)).count();
+                    overlap = (inter as f64) / (cand_rare.len().max(1) as f64);
+                }
+            }
+            let mut c_bonus = 0.0f64;
+            for (ci, ctop) in clause_top.iter().enumerate() {
+                if !clause_covered[ci] {
+                    if let Some(&sc) = ctop.get(cid) {
+                        c_bonus = c_bonus.max(0.30 * sc);
+                    }
+                }
+            }
+            let gain = (base_sc + 0.22 * uncovered_gain + c_bonus) * (1.0 - 0.18 * overlap);
+            if gain > best_gain {
+                best_gain = gain;
+                best_idx = idx;
+            }
+        }
+        let (_, pick) = candidates.remove(best_idx);
+        if let Some(p_toks) = details.best_passage_tokens.get(&pick.id) {
+            for t in q_set {
+                if p_toks.contains(t) {
+                    *remaining_w.get_mut(t).unwrap() *= 0.35;
+                }
+            }
+            for t in p_toks {
+                if *df.get(t).unwrap_or(&n_docs) <= rare_cutoff {
+                    selected_rare.insert(t.clone());
+                }
+            }
+        }
+        for (ci, ctop) in clause_top.iter().enumerate() {
+            if ctop.contains_key(&pick.id) {
+                clause_covered[ci] = true;
+            }
+        }
+        chosen.push(pick);
+    }
+    chosen.extend(candidates.into_iter().map(|(_, e)| e));
+    chosen.extend(tail);
+    chosen
+}
+
+fn build_bidirectional_graph(live_by_id: &HashMap<String, EntryMeta>) -> HashMap<String, HashSet<String>> {
+    let mut adj: HashMap<String, HashSet<String>> = live_by_id
+        .keys()
+        .map(|k| (k.clone(), HashSet::new()))
+        .collect();
+    for (eid, e) in live_by_id {
+        for rid in &e.related {
+            if live_by_id.contains_key(rid) && rid != eid {
+                adj.get_mut(eid).unwrap().insert(rid.clone());
+                adj.get_mut(rid).unwrap().insert(eid.clone());
+            }
+        }
+    }
+    adj
+}
+
+fn expand_neighbors(
+    direct: &[EntryMeta],
+    adj: &HashMap<String, HashSet<String>>,
+    live_by_id: &HashMap<String, EntryMeta>,
+    excluded: &HashSet<String>,
+    direct_ids: &HashSet<String>,
+    hops: usize,
+    order_pos: &HashMap<String, usize>,
+) -> Vec<EntryMeta> {
+    let mut hop1: Vec<(usize, EntryMeta)> = Vec::new();
+    let mut seen: HashSet<String> = excluded.union(direct_ids).cloned().collect();
+    for seed in direct {
+        if let Some(nbs) = adj.get(&seed.id) {
+            let mut sorted_nbs: Vec<&String> = nbs.iter().collect();
+            sorted_nbs.sort_by_key(|x| order_pos[*x]);
+            for rid in sorted_nbs {
+                if !seen.contains(rid) {
+                    seen.insert(rid.clone());
+                    hop1.push((1, live_by_id[rid].clone()));
+                }
+            }
+        }
+    }
+    let mut hop2: Vec<(usize, EntryMeta)> = Vec::new();
+    if hops >= 2 {
+        for (_, n1) in &hop1 {
+            if let Some(nbs) = adj.get(&n1.id) {
+                let mut sorted_nbs: Vec<&String> = nbs.iter().collect();
+                sorted_nbs.sort_by_key(|x| order_pos[*x]);
+                for rid in sorted_nbs {
+                    if !seen.contains(rid) {
+                        seen.insert(rid.clone());
+                        hop2.push((2, live_by_id[rid].clone()));
+                    }
+                }
+            }
+        }
+    }
+    let mut combined = hop1;
+    combined.extend(hop2);
+    combined.sort_by_key(|(h, e)| (*h, depth_rank(&e.depth), order_pos[&e.id]));
+    combined.into_iter().map(|(_, e)| e).collect()
+}
+
+fn apply_budget_and_cap(
+    direct: &[EntryMeta],
+    neighbors: &[EntryMeta],
+    bodies: &HashMap<String, String>,
+    max_related: usize,
+    max_tokens: usize,
+    neighbor_reserve: usize,
+) -> Vec<EntryMeta> {
+    let mut ordered: Vec<EntryMeta> = Vec::new();
+    if neighbor_reserve > 0 && !neighbors.is_empty() && max_related > 1 {
+        let n_keep = neighbors.len().min(neighbor_reserve);
+        let d_cap = max_related.saturating_sub(n_keep).max(1);
+        ordered.extend(direct.iter().take(d_cap).cloned());
+        ordered.extend(neighbors.iter().take(n_keep).cloned());
+        if ordered.len() < max_related {
+            let rem = max_related - ordered.len();
+            ordered.extend(direct.iter().skip(d_cap).take(rem).cloned());
+        }
+    } else {
+        ordered.extend(direct.iter().cloned());
+        ordered.extend(neighbors.iter().cloned());
+        ordered.truncate(max_related);
+    }
+
+    if max_tokens == 0 {
+        ordered.truncate(max_related);
+        return ordered;
+    }
+
+    let mut selected: Vec<EntryMeta> = Vec::new();
+    let mut used = 0usize;
+    for e in ordered {
+        let tok = estimate_tokens(&bodies[&e.id]);
+        if !selected.is_empty() && used + tok > max_tokens {
+            continue;
+        }
+        selected.push(e);
+        used += tok;
+        if selected.len() >= max_related {
+            break;
+        }
+    }
+    selected
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_archive(
+    root: &Path,
+    interlocutor: Option<&str>,
+    terms: &[String],
+    raw_query: &str,
+    query_norm: &str,
+    scoring: &str,
+    use_temporal: bool,
+    min_score: f64,
+    limit: usize,
+) -> (Vec<EntryMeta>, HashMap<String, String>) {
+    let archive_dir = root.join("archive");
+    if !archive_dir.is_dir() {
+        return (Vec::new(), HashMap::new());
+    }
+    let mut arch_entries = Vec::new();
+    let mut arch_bodies = HashMap::new();
+    for path in sorted_md_files(&archive_dir) {
+        let text = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let (fm, body) = parse_entry(&text);
+        if body.is_empty() {
+            continue;
+        }
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let id_s = fm_get_str(&fm, "id");
+        let eid = format!("archive:{}", if id_s.is_empty() { &stem } else { id_s });
+        let etype_s = fm_get_str(&fm, "type");
+        let sal = fm.get("salience").and_then(|v| v.as_str()).and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
+        let entry = EntryMeta {
+            id: eid.clone(),
+            file: String::new(),
+            etype: if etype_s.is_empty() { "episode".to_string() } else { etype_s.to_string() },
+            subject: fm_get_str(&fm, "subject").to_string(),
+            parent: fm_get_str(&fm, "parent").to_string(),
+            for_field: fm_get_str(&fm, "for").to_string(),
+            depth: "settled".to_string(),
+            pin: false,
+            ttl_days: None,
+            updated: fm_get_str(&fm, "updated").to_string(),
+            event_date: fm_get_str(&fm, "event_date").to_string(),
+            salience: sal,
+            status: "active".to_string(),
+            keywords: fm_get_list(&fm, "keywords").to_vec(),
+            related: Vec::new(),
+            summary: String::new(),
+        };
+        if !eligible(&entry, interlocutor, terms, query_norm) {
+            continue;
+        }
+        arch_entries.push(entry);
+        arch_bodies.insert(eid, body);
+    }
+    if arch_entries.is_empty() {
+        return (Vec::new(), HashMap::new());
+    }
+
+    let mut score_map: HashMap<String, f64> = HashMap::new();
+    if !terms.is_empty() {
+        for e in &arch_entries {
+            let hits = term_hits(e, &arch_bodies[&e.id], terms);
+            if hits > 0 {
+                *score_map.entry(e.id.clone()).or_insert(0.0) += (hits as f64) * 3.0;
+            }
+        }
+    }
+    if !raw_query.is_empty() {
+        let qmap = if scoring == "legacy" {
+            score_by_query_legacy(&arch_entries, &arch_bodies, query_norm, &query_grams(raw_query))
+        } else {
+            score_by_query_bm25(&arch_entries, &arch_bodies, raw_query, query_norm, false, use_temporal).0
+        };
+        for (eid, sc) in qmap {
+            *score_map.entry(eid).or_insert(0.0) += sc;
+        }
+    }
+    let cutoff = min_score.max(0.5);
+    let mut ranked: Vec<(f64, EntryMeta)> = arch_entries
+        .into_iter()
+        .filter_map(|e| {
+            let sc = *score_map.get(&e.id).unwrap_or(&0.0);
+            if sc >= cutoff { Some((sc, e)) } else { None }
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    ranked.truncate(limit);
+    (ranked.into_iter().map(|(_, e)| e).collect(), arch_bodies)
+}
+
+fn select_fatrag_packs(
+    fatrag_dirs: &[String],
+    terms: &[String],
+    query_norm: &str,
+    q_grams: &HashSet<String>,
+    match_mode: &str,
+    max_cls: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>, String> {
+    if fatrag_dirs.is_empty() || limit == 0 || (terms.is_empty() && query_norm.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let max_rank = max_cls.and_then(classification_rank);
+    let mut selected: Vec<(f64, usize, String)> = Vec::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+
+    for raw_dir in fatrag_dirs {
+        let root = fs::canonicalize(raw_dir).unwrap_or_else(|_| PathBuf::from(raw_dir));
+        let index_path = root.join("index.json");
+        let txt = fs::read_to_string(&index_path)
+            .map_err(|e| format!("cannot read fatrag index {}: {}", index_path.display(), e))?;
+        let data: Value = serde_json::from_str(&txt)
+            .map_err(|e| format!("cannot read fatrag index {}: {}", index_path.display(), e))?;
+        let packs = data
+            .get("packs")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("cannot read fatrag index {}: missing packs", index_path.display()))?;
+
+        for p in packs {
+            let obj = match p.as_object() {
+                Some(o) => o,
+                None => continue,
+            };
+            let file_s = match obj.get("file").and_then(|v| v.as_str()) {
+                Some(s) => s,
+                None => continue,
+            };
+            let cls = obj.get("classification").and_then(|v| v.as_str()).unwrap_or("public");
+            let rank = classification_rank(cls);
+            if let Some(mr) = max_rank {
+                if rank.is_none() || rank.unwrap() > mr {
+                    continue;
+                }
+            }
+            let title = normalize(obj.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+            let kws: Vec<String> = obj
+                .get("keywords")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(normalize)).collect())
+                .unwrap_or_default();
+
+            let mut score = 0.0;
+            if !terms.is_empty() {
+                let hits = terms
+                    .iter()
+                    .filter(|t| title.contains(t.as_str()) || kws.iter().any(|kw| kw.contains(t.as_str())))
+                    .count();
+                if match_mode == "all" && hits < terms.len() {
+                    continue;
+                }
+                score += (hits as f64) * 3.0;
+            }
+            if !query_norm.is_empty() {
+                let kw_hits = kws.iter().filter(|kw| !kw.is_empty() && query_norm.contains(kw.as_str())).count();
+                let title_overlap = q_grams.intersection(&query_grams(&title)).count();
+                if kw_hits > 0 {
+                    score += (kw_hits as f64) * 3.0;
+                }
+                if title_overlap >= 2 {
+                    score += title_overlap as f64;
+                }
+            }
+            if score <= 0.0 {
+                continue;
+            }
+            let pack_path = match fs::canonicalize(root.join(file_s)) {
+                Ok(pp) => pp,
+                Err(_) => continue,
+            };
+            if !pack_path.starts_with(&root) || !pack_path.is_file() || seen_files.contains(&pack_path) {
+                continue;
+            }
+            seen_files.insert(pack_path.clone());
+            if let Ok(ptxt) = fs::read_to_string(&pack_path) {
+                let (_, body) = parse_entry(&ptxt);
+                if !body.is_empty() {
+                    let ord = selected.len();
+                    selected.push((score, ord, body));
+                }
+            }
+        }
+    }
+
+    selected.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    Ok(selected.into_iter().take(limit).map(|(_, _, b)| b).collect())
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let mut repo: Option<String> = None;
+    let mut interlocutor: Option<String> = None;
+    let mut today_arg: Option<String> = None;
+    let mut match_mode = "any".to_string();
+    let mut query_arg: Option<String> = None;
+    let mut profile = "roleplay".to_string();
+    let mut scoring_ov: Option<String> = None;
+    let mut depth_mode_ov: Option<String> = None;
+    let mut prf_ov: Option<bool> = None;
+    let mut temporal_ov: Option<bool> = None;
+    let mut archive_ov: Option<bool> = None;
+    let mut hops_ov: Option<usize> = None;
+    let mut min_score_ov: Option<f64> = None;
+    let mut max_tokens_ov: Option<usize> = None;
+    let mut max_related_ov: Option<usize> = None;
+    let mut packing_ov: Option<bool> = None;
+    let mut submodular_ov: Option<bool> = None;
+    let mut fatrag_dirs: Vec<String> = Vec::new();
+    let mut max_classification: Option<String> = None;
+    let mut fatrag_max: usize = 3;
+    let mut keywords: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--with" => { i += 1; if i >= args.len() { return 2; } interlocutor = Some(args[i].clone()); }
+            "--today" => { i += 1; if i >= args.len() { return 2; } today_arg = Some(args[i].clone()); }
+            "--match" => {
+                i += 1; if i >= args.len() { return 2; }
+                if !matches!(args[i].as_str(), "any" | "all") { eprintln!("error: invalid --match"); return 2; }
+                match_mode = args[i].clone();
+            }
+            "--query" => { i += 1; if i >= args.len() { return 2; } query_arg = Some(args[i].clone()); }
+            "--profile" => {
+                i += 1; if i >= args.len() { return 2; }
+                if !matches!(args[i].as_str(), "roleplay" | "agent") { eprintln!("error: invalid --profile"); return 2; }
+                profile = args[i].clone();
+            }
+            "--scoring" => {
+                i += 1; if i >= args.len() { return 2; }
+                if !matches!(args[i].as_str(), "bm25" | "legacy") { eprintln!("error: invalid --scoring"); return 2; }
+                scoring_ov = Some(args[i].clone());
+            }
+            "--depth-mode" => {
+                i += 1; if i >= args.len() { return 2; }
+                if !matches!(args[i].as_str(), "soft" | "hard") { eprintln!("error: invalid --depth-mode"); return 2; }
+                depth_mode_ov = Some(args[i].clone());
+            }
+            "--prf" => prf_ov = Some(true),
+            "--no-prf" => prf_ov = Some(false),
+            "--temporal-boost" => temporal_ov = Some(true),
+            "--no-temporal-boost" => temporal_ov = Some(false),
+            "--archive-fallback" => archive_ov = Some(true),
+            "--no-archive-fallback" => archive_ov = Some(false),
+            "--hops" => {
+                i += 1; if i >= args.len() { return 2; }
+                match args[i].parse::<usize>() {
+                    Ok(v @ (1 | 2)) => hops_ov = Some(v),
+                    _ => { eprintln!("error: invalid --hops"); return 2; }
+                }
+            }
+            "--min-score" => {
+                i += 1; if i >= args.len() { return 2; }
+                match args[i].parse::<f64>() {
+                    Ok(v) => min_score_ov = Some(v),
+                    Err(_) => { eprintln!("error: invalid --min-score"); return 2; }
+                }
+            }
+            "--max-tokens" => {
+                i += 1; if i >= args.len() { return 2; }
+                match args[i].parse::<usize>() {
+                    Ok(v) => max_tokens_ov = Some(v),
+                    Err(_) => { eprintln!("error: invalid --max-tokens"); return 2; }
+                }
+            }
+            "--max-related" => {
+                i += 1; if i >= args.len() { return 2; }
+                match args[i].parse::<usize>() {
+                    Ok(v) => max_related_ov = Some(v),
+                    Err(_) => { eprintln!("error: invalid --max-related"); return 2; }
+                }
+            }
+            "--passage-packing" => packing_ov = Some(true),
+            "--no-passage-packing" => packing_ov = Some(false),
+            "--submodular" => submodular_ov = Some(true),
+            "--no-submodular" => submodular_ov = Some(false),
+            "--fatrag" => { i += 1; if i >= args.len() { return 2; } fatrag_dirs.push(args[i].clone()); }
+            "--max-classification" => {
+                i += 1; if i >= args.len() { return 2; }
+                if !matches!(args[i].as_str(), "public" | "internal" | "confidential") {
+                    eprintln!("error: invalid --max-classification");
+                    return 2;
+                }
+                max_classification = Some(args[i].clone());
+            }
+            "--fatrag-max" => {
+                i += 1; if i >= args.len() { return 2; }
+                match args[i].parse::<usize>() {
+                    Ok(v) => fatrag_max = v,
+                    Err(_) => { eprintln!("error: invalid --fatrag-max"); return 2; }
+                }
+            }
+            "-h" | "--help" => {
+                println!("usage: neveremem inject <memory-repo> [options] [keywords...]");
+                return 0;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("error: unrecognized argument: {}", s);
+                return 2;
+            }
+            s => {
+                if repo.is_none() {
+                    repo = Some(s.to_string());
+                } else {
+                    keywords.push(s.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let repo = match repo {
+        Some(r) => r,
+        None => {
+            eprintln!("error: missing required argument <repo>");
+            return 2;
+        }
+    };
+
+    let mut cfg = ProfileCfg::for_profile(&profile);
+    if let Some(v) = scoring_ov { cfg.scoring = v; }
+    if let Some(v) = depth_mode_ov { cfg.depth_mode = v; }
+    if let Some(v) = prf_ov { cfg.prf = v; }
+    if let Some(v) = temporal_ov { cfg.temporal_boost = v; }
+    if let Some(v) = archive_ov { cfg.archive_fallback = v; }
+    if let Some(v) = hops_ov { cfg.hops = v; }
+    if let Some(v) = min_score_ov { cfg.min_score = v; }
+    if let Some(v) = max_tokens_ov { cfg.max_tokens = v; }
+    if let Some(v) = max_related_ov { cfg.max_related = v; }
+    if let Some(v) = packing_ov { cfg.passage_packing = v; }
+    if let Some(v) = submodular_ov { cfg.submodular = v; }
+
+    let today = if let Some(t) = today_arg {
+        match SimpleDate::from_iso(&t) {
+            Some(d) => d,
+            None => {
+                eprintln!("error: --today needs YYYY-MM-DD");
+                return 2;
+            }
+        }
+    } else {
+        SimpleDate::today_local_or_utc()
+    };
+
+    let root = Path::new(&repo);
+    let terms: Vec<String> = keywords.iter().map(|k| normalize(k)).filter(|t| !t.is_empty()).collect();
+    let raw_query = query_arg.unwrap_or_default();
+    let query_norm = if raw_query.is_empty() { String::new() } else { normalize(&raw_query) };
+    let q_grams = if raw_query.is_empty() { HashSet::new() } else { query_grams(&raw_query) };
+
+    let index_path = root.join("index.json");
+    let index_txt = match fs::read_to_string(&index_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {}", index_path.display(), e);
+            return 2;
+        }
+    };
+    let index_val: Value = match serde_json::from_str(&index_txt) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {}", index_path.display(), e);
+            return 2;
+        }
+    };
+    let raw_entries = match index_val.get("entries").and_then(|v| v.as_array()) {
+        Some(a) => a,
+        None => {
+            eprintln!("error: cannot read {}: missing entries", index_path.display());
+            return 2;
+        }
+    };
+
+    let mut ordered: Vec<EntryMeta> = Vec::with_capacity(raw_entries.len());
+    let mut seen_meta: HashSet<String> = HashSet::new();
+    for v in raw_entries {
+        if let Some(em) = EntryMeta::from_json(v) {
+            if seen_meta.insert(em.id.clone()) {
+                ordered.push(em);
+            }
+        }
+    }
+
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut bodies: HashMap<String, String> = HashMap::new();
+    for e in &ordered {
+        let p = match fs::canonicalize(root.join(&e.file)) {
+            Ok(cp) if cp.starts_with(&root_canon) && cp.is_file() => cp,
+            _ => continue,
+        };
+        if let Ok(txt) = fs::read_to_string(&p) {
+            let (_, body) = parse_entry(&txt);
+            bodies.insert(e.id.clone(), body);
+        }
+    }
+
+    let live: Vec<EntryMeta> = ordered
+        .into_iter()
+        .filter(|e| {
+            e.status == "active"
+                && !expired(e, today)
+                && eligible(e, interlocutor.as_deref(), &terms, &query_norm)
+                && bodies.get(&e.id).map(|b| !b.is_empty()).unwrap_or(false)
+        })
+        .collect();
+    let live_by_id: HashMap<String, EntryMeta> = live.iter().map(|e| (e.id.clone(), e.clone())).collect();
+    let order_pos: HashMap<String, usize> = live.iter().enumerate().map(|(i, e)| (e.id.clone(), i)).collect();
+
+    let core: Vec<EntryMeta> = live.iter().filter(|e| e.depth == "core").take(MAX_CORE).cloned().collect();
+    let core_ids: HashSet<String> = core.iter().map(|e| e.id.clone()).collect();
+
+    let intentions: Vec<EntryMeta> = live
+        .iter()
+        .filter(|e| e.etype == "intention" && e.status == "active" && !core_ids.contains(&e.id))
+        .take(MAX_INTENTIONS)
+        .cloned()
+        .collect();
+    let intention_ids: HashSet<String> = intentions.iter().map(|e| e.id.clone()).collect();
+
+    let pinned: Vec<EntryMeta> = live
+        .iter()
+        .filter(|e| e.pin && e.etype != "intention" && !core_ids.contains(&e.id))
+        .take(MAX_PINNED)
+        .cloned()
+        .collect();
+    let pinned_ids: HashSet<String> = pinned.iter().map(|e| e.id.clone()).collect();
+
+    let mut excluded: HashSet<String> = core_ids.clone();
+    excluded.extend(intention_ids);
+    excluded.extend(pinned_ids);
+
+    let mut related: Vec<EntryMeta> = Vec::new();
+    let mut temporal_signals: Option<TemporalSignals> = None;
+    let mut render_bodies = bodies.clone();
+
+    if !terms.is_empty() || !query_norm.is_empty() {
+        let pool: Vec<EntryMeta> = live.iter().filter(|e| !excluded.contains(&e.id)).cloned().collect();
+        let mut score_map: HashMap<String, f64> = HashMap::new();
+        let mut bm25_details: Option<Bm25Details> = None;
+
+        if !terms.is_empty() {
+            for e in &pool {
+                let hits = term_hits(e, &bodies[&e.id], &terms);
+                if match_mode == "all" && hits < terms.len() {
+                    continue;
+                }
+                if hits > 0 {
+                    *score_map.entry(e.id.clone()).or_insert(0.0) += (hits as f64) * 3.0;
+                }
+            }
+        }
+        if !query_norm.is_empty() {
+            let qmap = if cfg.scoring == "legacy" {
+                score_by_query_legacy(&pool, &bodies, &query_norm, &q_grams)
+            } else {
+                let (qm, ts, det) = score_by_query_bm25_detailed(
+                    &pool, &bodies, &raw_query, &query_norm,
+                    cfg.prf, cfg.temporal_boost, cfg.fuzzy_recovery, cfg.speaker_align, cfg.ppr,
+                );
+                temporal_signals = ts;
+                bm25_details = Some(det);
+                qm
+            };
+            for (eid, qsc) in qmap {
+                *score_map.entry(eid).or_insert(0.0) += qsc;
+            }
+        }
+
+        let mut scored: Vec<(f64, EntryMeta)> = Vec::new();
+        for e in &pool {
+            let raw_sc = *score_map.get(&e.id).unwrap_or(&0.0);
+            if raw_sc <= 0.0 || raw_sc < cfg.min_score {
+                continue;
+            }
+            let mut eff_sc = raw_sc;
+            if cfg.depth_mode == "soft" && e.depth == "settled" {
+                eff_sc *= cfg.settled_factor;
+            }
+            scored.push((eff_sc, e.clone()));
+        }
+
+        if cfg.depth_mode == "hard" {
+            scored.sort_by(|a, b| {
+                depth_rank(&a.1.depth)
+                    .cmp(&depth_rank(&b.1.depth))
+                    .then_with(|| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| order_pos[&a.1.id].cmp(&order_pos[&b.1.id]))
+            });
+        } else {
+            scored.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| depth_rank(&a.1.depth).cmp(&depth_rank(&b.1.depth)))
+                    .then_with(|| order_pos[&a.1.id].cmp(&order_pos[&b.1.id]))
+            });
+        }
+
+        let direct: Vec<EntryMeta> = if cfg.submodular && cfg.depth_mode != "hard" {
+            if let Some(ref det) = bm25_details {
+                submodular_rerank(&scored, det, cfg.max_related)
+            } else {
+                scored.iter().map(|(_, e)| e.clone()).collect()
+            }
+        } else {
+            scored.iter().map(|(_, e)| e.clone()).collect()
+        };
+
+        if cfg.passage_packing && cfg.max_tokens > 0 {
+            if let Some(ref det) = bm25_details {
+                if !det.passage_scores_by_entry.is_empty() {
+                    let q_idf_map: Option<HashMap<String, f64>> = if !det.effective_q_set.is_empty() {
+                        Some(
+                            det.effective_q_set
+                                .iter()
+                                .map(|qt| {
+                                    let d = *det.df.get(qt).unwrap_or(&0) as f64;
+                                    let n = det.n_docs.max(1) as f64;
+                                    (qt.clone(), ((n - d + 0.5) / (d + 0.5) + 1.0).ln())
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                    let rank_by_id: HashMap<&str, usize> =
+                        direct.iter().enumerate().map(|(i, e)| (e.id.as_str(), i)).collect();
+                    let budget = cfg.max_tokens;
+                    let role_tgt = dialogue_role_target(&raw_query);
+                    let preserve_long = role_tgt == Some("assistant");
+                    let compact_asst = role_tgt == Some("user");
+                    for e in &pool {
+                        if let Some(p_sc) = det.passage_scores_by_entry.get(&e.id) {
+                            let rk = *rank_by_id.get(e.id.as_str()).unwrap_or(&99);
+                            let (max_p, tok_cap) = if rk < 2 {
+                                let cap = if preserve_long {
+                                    (budget / 2).max(500).min(1400)
+                                } else {
+                                    (budget / 4).max(280).min(650)
+                                };
+                                (4, cap)
+                            } else if rk < 5 {
+                                (3, (budget / 6).max(200).min(480))
+                            } else {
+                                (2, (budget / 10).max(140).min(320))
+                            };
+                            let packed = pack_focused_passages(
+                                &bodies[&e.id],
+                                p_sc,
+                                max_p,
+                                8,
+                                4,
+                                2,
+                                tok_cap,
+                                if det.effective_q_set.is_empty() { None } else { Some(&det.effective_q_set) },
+                                q_idf_map.as_ref(),
+                                preserve_long,
+                                compact_asst,
+                            );
+                            render_bodies.insert(e.id.clone(), packed);
+                        }
+                    }
+                }
+            }
+        }
+
+        let direct_ids: HashSet<String> = direct.iter().map(|e| e.id.clone()).collect();
+        let adj = build_bidirectional_graph(&live_by_id);
+        let direct_slice = &direct[..direct.len().min(cfg.max_related)];
+        let neighbors = expand_neighbors(
+            direct_slice, &adj, &live_by_id, &excluded, &direct_ids, cfg.hops, &order_pos,
+        );
+        related = apply_budget_and_cap(
+            &direct, &neighbors, &render_bodies, cfg.max_related, cfg.max_tokens, cfg.neighbor_reserve,
+        );
+
+        let top_live = scored.first().map(|(s, _)| *s).unwrap_or(0.0);
+        let mut low_coverage = false;
+        if !raw_query.is_empty() && !scored.is_empty() {
+            let q_tok_set: HashSet<String> = tokenize(&raw_query).into_iter().collect();
+            if !q_tok_set.is_empty() {
+                let top_body_toks: HashSet<String> = tokenize(&bodies[&scored[0].1.id]).into_iter().collect();
+                let inter = q_tok_set.intersection(&top_body_toks).count();
+                low_coverage = ((inter as f64) / (q_tok_set.len() as f64)) < 0.5;
+            }
+        }
+        if cfg.archive_fallback && (top_live < 1.5 || low_coverage) {
+            let limit = cfg.max_related.saturating_sub(related.len()).max(1);
+            let (arch_entries, arch_bodies) = search_archive(
+                root,
+                interlocutor.as_deref(),
+                &terms,
+                &raw_query,
+                &query_norm,
+                &cfg.scoring,
+                cfg.temporal_boost,
+                cfg.min_score,
+                limit,
+            );
+            if !arch_entries.is_empty() {
+                for (k, v) in arch_bodies {
+                    bodies.insert(k.clone(), v.clone());
+                    render_bodies.insert(k, v);
+                }
+                related.extend(arch_entries);
+                related.truncate(cfg.max_related);
+            }
+        }
+
+        if profile == "agent" && cfg.temporal_boost {
+            if let Some(ref ts) = temporal_signals {
+                if ts.is_temporal && related.len() > 1 {
+                    related.sort_by(|a, b| {
+                        let a_has = if a.event_date.is_empty() { 1 } else { 0 };
+                        let b_has = if b.event_date.is_empty() { 1 } else { 0 };
+                        let a_dt = if !a.event_date.is_empty() {
+                            a.event_date.as_str()
+                        } else if !a.updated.is_empty() {
+                            a.updated.as_str()
+                        } else {
+                            "9999-99-99"
+                        };
+                        let b_dt = if !b.event_date.is_empty() {
+                            b.event_date.as_str()
+                        } else if !b.updated.is_empty() {
+                            b.updated.as_str()
+                        } else {
+                            "9999-99-99"
+                        };
+                        a_has.cmp(&b_has).then_with(|| a_dt.cmp(b_dt)).then_with(|| a.id.cmp(&b.id))
+                    });
+                }
+            }
+        }
+    }
+
+    let fatrag_bodies = match select_fatrag_packs(
+        &fatrag_dirs,
+        &terms,
+        &query_norm,
+        &q_grams,
+        &match_mode,
+        max_classification.as_deref(),
+        fatrag_max,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+
+    let mut blocks: Vec<String> = Vec::new();
+    if !core.is_empty() {
+        let core_texts: Vec<String> = core.iter().map(|e| bodies[&e.id].clone()).collect();
+        blocks.push(fuse_core(&core_texts));
+    }
+    blocks.extend(fatrag_bodies);
+    for e in &related {
+        blocks.push(render_bodies[&e.id].clone());
+    }
+    for e in pinned.iter().chain(intentions.iter()) {
+        blocks.push(bodies[&e.id].clone());
+    }
+
+    if !blocks.is_empty() {
+        println!("{}", blocks.join("\n\n"));
+        0
+    } else {
+        1
+    }
+}
