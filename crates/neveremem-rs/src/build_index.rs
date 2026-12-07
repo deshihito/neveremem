@@ -168,7 +168,7 @@ fn clean_subindexes(index_dir: &Path) {
     }
 }
 
-fn write_hierarchy_indexes(index_dir: &Path, entries: &[IndexEntry]) -> (Vec<String>, BTreeSet<String>) {
+fn write_hierarchy_indexes(index_dir: &Path, entries: &[IndexEntry]) -> Result<(Vec<String>, BTreeSet<String>), std::io::Error> {
     let mut domains: BTreeMap<String, (Vec<&IndexEntry>, BTreeMap<String, Vec<&IndexEntry>>)> = BTreeMap::new();
     for e in entries {
         if e.parent.is_empty() || !parent_re().is_match(&e.parent) {
@@ -184,9 +184,9 @@ fn write_hierarchy_indexes(index_dir: &Path, entries: &[IndexEntry]) -> (Vec<Str
         }
     }
     if domains.is_empty() {
-        return (Vec::new(), BTreeSet::new());
+        return Ok((Vec::new(), BTreeSet::new()));
     }
-    let _ = fs::create_dir_all(index_dir);
+    fs::create_dir_all(index_dir)?;
     let mut top_links = Vec::new();
     let mut reserved = BTreeSet::new();
 
@@ -211,7 +211,7 @@ fn write_hierarchy_indexes(index_dir: &Path, entries: &[IndexEntry]) -> (Vec<Str
             dlines.push("## Subdomains".to_string());
             dlines.push(String::new());
             let sub_dir = index_dir.join(dom);
-            let _ = fs::create_dir_all(&sub_dir);
+            fs::create_dir_all(&sub_dir)?;
             for (sub, members) in subs {
                 dlines.push(format!("- [{}/{}]({}/{}.md) — {} entries", dom, sub, dom, sub, members.len()));
                 let mut slines = vec![format!("# INDEX: {}/{}", dom, sub), String::new()];
@@ -219,13 +219,13 @@ fn write_hierarchy_indexes(index_dir: &Path, entries: &[IndexEntry]) -> (Vec<Str
                     slines.push(entry_line(e, "../../"));
                 }
                 slines.push(String::new());
-                let _ = fs::write(sub_dir.join(format!("{}.md", sub)), slines.join("\n"));
+                fs::write(sub_dir.join(format!("{}.md", sub)), slines.join("\n"))?;
             }
         }
         dlines.push(String::new());
-        let _ = fs::write(index_dir.join(format!("{}.md", dom)), dlines.join("\n"));
+        fs::write(index_dir.join(format!("{}.md", dom)), dlines.join("\n"))?;
     }
-    (top_links, reserved)
+    Ok((top_links, reserved))
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -303,7 +303,13 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     clean_subindexes(&index_dir);
-    let (hierarchy_links, reserved_domains) = write_hierarchy_indexes(&index_dir, &entries);
+    let (hierarchy_links, reserved_domains) = match write_hierarchy_indexes(&index_dir, &entries) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("error: cannot write hierarchy indexes: {}", err);
+            return 1;
+        }
+    };
 
     let mut top_entries: Vec<&IndexEntry> = Vec::new();
     let mut overflow: Vec<&IndexEntry> = Vec::new();
@@ -333,7 +339,10 @@ pub fn run(args: &[String]) -> i32 {
             lines.extend(hierarchy_links);
         }
         lines.push(String::new());
-        let _ = fs::write(root.join("INDEX.md"), lines.join("\n"));
+        if let Err(err) = fs::write(root.join("INDEX.md"), lines.join("\n")) {
+            eprintln!("error: cannot write INDEX.md: {}", err);
+            return 1;
+        }
         let suffix = if reserved_domains.is_empty() {
             String::new()
         } else {
@@ -351,7 +360,10 @@ pub fn run(args: &[String]) -> i32 {
         groups.entry(e.subject.clone()).or_default().push(e);
     }
 
-    let _ = fs::create_dir_all(&index_dir);
+    if let Err(err) = fs::create_dir_all(&index_dir) {
+        eprintln!("error: cannot create index directory: {}", err);
+        return 1;
+    }
     let mut used_stems: HashMap<String, String> = reserved_domains
         .iter()
         .map(|d| (d.clone(), format!("__domain__:{}", d)))
@@ -378,11 +390,17 @@ pub fn run(args: &[String]) -> i32 {
                 glines.push(entry_line(e, "../"));
             }
             glines.push(String::new());
-            let _ = fs::write(index_dir.join(format!("{}.md", stem)), glines.join("\n"));
+            if let Err(err) = fs::write(index_dir.join(format!("{}.md", stem)), glines.join("\n")) {
+                eprintln!("error: cannot write overflow index {}.md: {}", stem, err);
+                return 1;
+            }
         }
     }
     lines.push(String::new());
-    let _ = fs::write(root.join("INDEX.md"), lines.join("\n"));
+    if let Err(err) = fs::write(root.join("INDEX.md"), lines.join("\n")) {
+        eprintln!("error: cannot write INDEX.md: {}", err);
+        return 1;
+    }
     let dom_suffix = if reserved_domains.is_empty() {
         String::new()
     } else {
