@@ -303,8 +303,10 @@ def _clean_sentence(sent: str, speaker_names_ext: set[str]) -> str:
             s = s2
         for spk in sorted(speaker_names_ext, key=len, reverse=True):
             if spk:
+                # Strip only vocative speaker address (greeting + name, OR name followed by [,!:-]),
+                # never a grammatical subject like "Caroline went to..." or "Melanie is..."
                 s = re.sub(
-                    rf"^(?:(?:hey|hi|hello|thanks(?:\s+so\s+much)?|thank\s+you|yep|yeah|yes)\b)?\s*,?\s*{re.escape(spk)}\b[!.,:\s-]*",
+                    rf"^(?:(?:hey|hi|hello|thanks(?:\s+so\s+much)?|thank\s+you|yep|yeah|yes)\b\s*,?\s*{re.escape(spk)}\b[!.,:\s-]*|{re.escape(spk)}\b\s*[,!:-]\s*)",
                     "",
                     s,
                     flags=re.IGNORECASE,
