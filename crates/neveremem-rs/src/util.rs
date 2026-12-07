@@ -95,6 +95,47 @@ impl SimpleDate {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        #[cfg(unix)]
+        {
+            #[repr(C)]
+            struct Tm {
+                tm_sec: i32,
+                tm_min: i32,
+                tm_hour: i32,
+                tm_mday: i32,
+                tm_mon: i32,
+                tm_year: i32,
+                tm_wday: i32,
+                tm_yday: i32,
+                tm_isdst: i32,
+                tm_gmtoff: isize,
+                tm_zone: *const std::ffi::c_char,
+            }
+            extern "C" {
+                fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+            }
+            let mut out = Tm {
+                tm_sec: 0,
+                tm_min: 0,
+                tm_hour: 0,
+                tm_mday: 0,
+                tm_mon: 0,
+                tm_year: 0,
+                tm_wday: 0,
+                tm_yday: 0,
+                tm_isdst: 0,
+                tm_gmtoff: 0,
+                tm_zone: std::ptr::null(),
+            };
+            let ptr = unsafe { localtime_r(&secs, &mut out) };
+            if !ptr.is_null() {
+                return Self {
+                    year: out.tm_year + 1900,
+                    month: (out.tm_mon + 1) as u32,
+                    day: out.tm_mday as u32,
+                };
+            }
+        }
         Self::from_days(secs.div_euclid(86400))
     }
 }
