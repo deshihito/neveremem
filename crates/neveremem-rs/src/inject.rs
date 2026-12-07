@@ -1331,9 +1331,13 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut bodies: HashMap<String, String> = HashMap::new();
     for e in &ordered {
-        let p = root.join(&e.file);
+        let p = match fs::canonicalize(root.join(&e.file)) {
+            Ok(cp) if cp.starts_with(&root_canon) && cp.is_file() => cp,
+            _ => continue,
+        };
         if let Ok(txt) = fs::read_to_string(&p) {
             let (_, body) = parse_entry(&txt);
             bodies.insert(e.id.clone(), body);

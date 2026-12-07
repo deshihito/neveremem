@@ -195,6 +195,7 @@ pub fn run_search(args: &[String]) -> i32 {
         }
     }
 
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut pool: Vec<EntryMeta> = Vec::new();
     let mut bodies: HashMap<String, String> = HashMap::new();
     for e in entries {
@@ -210,7 +211,10 @@ pub fn run_search(args: &[String]) -> i32 {
         if let Some(ref t) = etype {
             if &e.etype != t { continue; }
         }
-        let path = root.join(&e.file);
+        let path = match fs::canonicalize(root.join(&e.file)) {
+            Ok(cp) if cp.starts_with(&root_canon) && cp.is_file() => cp,
+            _ => continue,
+        };
         let txt = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(_) => continue,
