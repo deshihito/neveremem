@@ -297,20 +297,21 @@ def _split_sentences(text: str) -> list[str]:
 def _clean_sentence(sent: str, speaker_names_ext: set[str]) -> str:
     """Strip pure phatic greeting prefixes and speaker vocatives."""
     s = sent.strip()
+    sorted_spks = [spk for spk in sorted(speaker_names_ext, key=len, reverse=True) if spk]
     for _ in range(2):
+        # Strip greeting + vocative speaker name FIRST before PHATIC_PREFIX_RE removes the greeting
+        # (e.g., "Hey Alice I went..." -> "I went..."), while preserving grammatical subjects
+        # like "Alice went...".
+        for spk in sorted_spks:
+            s = re.sub(
+                rf"^(?:(?:hey|hi|hello|thanks(?:\s+so\s+much)?|thank\s+you|yep|yeah|yes)\b\s*,?\s*{re.escape(spk)}\b[!.,:\s-]*|{re.escape(spk)}\b\s*[,!:-]\s*)",
+                "",
+                s,
+                flags=re.IGNORECASE,
+            ).strip()
         s2 = PHATIC_PREFIX_RE.sub("", s).strip()
         if s2:
             s = s2
-        for spk in sorted(speaker_names_ext, key=len, reverse=True):
-            if spk:
-                # Strip only vocative speaker address (greeting + name, OR name followed by [,!:-]),
-                # never a grammatical subject like "Caroline went to..." or "Melanie is..."
-                s = re.sub(
-                    rf"^(?:(?:hey|hi|hello|thanks(?:\s+so\s+much)?|thank\s+you|yep|yeah|yes)\b\s*,?\s*{re.escape(spk)}\b[!.,:\s-]*|{re.escape(spk)}\b\s*[,!:-]\s*)",
-                    "",
-                    s,
-                    flags=re.IGNORECASE,
-                ).strip()
     return s
 
 
