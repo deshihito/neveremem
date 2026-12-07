@@ -15,7 +15,11 @@ jobs:
           python-version: "3.12"
       - name: Install pytest
         run: python3 -m pip install pytest
-      - name: Run tests
+      - name: Build and test Rust implementation
+        run: |
+          cargo test --manifest-path crates/neveremem-rs/Cargo.toml
+          cargo build --release --manifest-path crates/neveremem-rs/Cargo.toml
+      - name: Run tests (including Python-vs-Rust parity)
         run: python3 -m pytest tests/ -v
       - name: Validate examples
         run: |
