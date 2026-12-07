@@ -307,15 +307,16 @@ def _item_survives(item: FidelityItem, combined_facts_lower: str) -> bool:
     if not combined_facts_lower:
         return False
     val_low = item.value.lower()
-    if val_low in combined_facts_lower:
-        return True
 
     if item.kind == "number":
+        # Require non-digit boundaries so "5" does not match inside "15"
+        if re.search(rf"(?<![0-9]){re.escape(val_low)}(?![0-9])", combined_facts_lower):
+            return True
         # Check digit equivalence for spelled-out numbers (e.g. "four months" <-> "4 months")
         parts = val_low.split()
         if len(parts) == 2 and parts[0] in SPELLED_TO_DIGIT:
             alt = f"{SPELLED_TO_DIGIT[parts[0]]} {parts[1]}"
-            if alt in combined_facts_lower:
+            if re.search(rf"(?<![0-9]){re.escape(alt)}(?![a-z0-9])", combined_facts_lower):
                 return True
         # Check comma-stripped digits (e.g., "1,000" <-> "1000")
         nodelim = val_low.replace(",", "").lstrip("$")
@@ -324,19 +325,29 @@ def _item_survives(item: FidelityItem, combined_facts_lower: str) -> bool:
         return False
 
     if item.kind == "date":
+        if re.search(rf"(?<![a-z0-9]){re.escape(val_low)}(?![a-z0-9])", combined_facts_lower):
+            return True
         # Accept abbreviated month forms (e.g. "August" <-> "Aug")
         for full_m, abbr_m in MONTH_ABBREV.items():
             if full_m in val_low:
                 alt = val_low.replace(full_m, abbr_m)
-                if alt in combined_facts_lower:
+                if re.search(rf"(?<![a-z0-9]){re.escape(alt)}(?![a-z0-9])", combined_facts_lower):
                     return True
-        # Accept if all significant tokens of the date appear
+        # Accept reordered date forms (e.g. "July 4, 2023" <-> "4 July 2023") only when all
+        # significant tokens appear with exact word boundaries inside a compact <= 4-word span.
         toks = [t for t in re.findall(r"[a-z0-9]+", val_low) if t not in {"a", "the", "of", "on"}]
-        if toks and all(t in combined_facts_lower for t in toks):
-            return True
+        if toks:
+            fact_words = re.findall(r"[a-z0-9]+", combined_facts_lower)
+            win_len = max(len(toks) + 2, 4)
+            tok_set = set(toks)
+            for i in range(max(1, len(fact_words) - win_len + 1)):
+                if tok_set.issubset(fact_words[i : i + win_len]):
+                    return True
         return False
 
     if item.kind == "entity":
+        if val_low in combined_facts_lower:
+            return True
         # Strip punctuation/possessive differences
         norm_val = re.sub(r"[^a-z0-9\s+]", "", val_low).strip()
         norm_facts = re.sub(r"[^a-z0-9\s+]", "", combined_facts_lower)
@@ -344,7 +355,7 @@ def _item_survives(item: FidelityItem, combined_facts_lower: str) -> bool:
             return True
         return False
 
-    return False
+    return val_low in combined_facts_lower
 
 
 def check_conversation(
