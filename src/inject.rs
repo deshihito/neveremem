@@ -1169,23 +1169,24 @@ fn compress_line_shannon(
     let mut fallback_nonstop: Vec<(usize, String, f64)> = Vec::new();
     let mut prev_ended_sent = true;
     for (wi, w) in words.iter().enumerate() {
-        let clean = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '-');
+        let clean = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
         let ends_sent = w.ends_with('.') || w.ends_with('!') || w.ends_with('?') || w.ends_with(':');
         if clean.is_empty() {
             prev_ended_sent = ends_sent;
             continue;
         }
         let low = clean.to_ascii_lowercase();
-        let is_num = clean.bytes().any(|b| b.is_ascii_digit());
+        let is_num = clean.chars().any(|c| c.is_numeric());
+        let has_non_ascii = !clean.is_ascii();
         let is_ent = wi > 0
             && !prev_ended_sent
             && clean.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
             && !matches!(low.as_str(), "i" | "i'm" | "i've" | "i'd" | "i'll" | "image");
         prev_ended_sent = ends_sent;
-        if is_shannon_stop(&low) || (!is_num && clean.len() <= 1) {
+        if is_shannon_stop(&low) || (!is_num && !has_non_ascii && clean.chars().count() <= 1) {
             continue;
         }
-        let v = if is_num || is_ent || is_always_keep(&low) {
+        let v = if is_num || is_ent || has_non_ascii || is_always_keep(&low) {
             10.0
         } else {
             *stem_idf.get(&stem_en(&low)).unwrap_or(&3.0)
@@ -2646,5 +2647,41 @@ pub fn run(args: &[String]) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod shannon_compression_tests {
+    use super::*;
+
+    #[test]
+    fn compact_session_header_handles_fullwidth_digits_without_panic() {
+        assert_eq!(compact_session_header("[Session 1: 8 May, 2023]"), "[5/8/23]");
+        assert_eq!(
+            compact_session_header("[Session 1: 8 May, ２０２３]"),
+            "[Session 1: 8 May, ２０２３]"
+        );
+    }
+
+    #[test]
+    fn compress_line_shannon_preserves_ack_facts_single_digits_and_embedded_cjk() {
+        let alias = HashMap::new();
+        let idf = HashMap::new();
+
+        let s1 = compress_line_shannon(
+            "Alice: Sure, I never eat peanuts. I like almonds.",
+            &alias,
+            &idf,
+            1.5,
+            14,
+        );
+        assert!(s1.contains("never") && s1.contains("peanuts"), "got: {s1}");
+
+        let s2 = compress_line_shannon("Alice: I take 2 tablets with dinner.", &alias, &idf, 1.5, 14);
+        assert!(s2.split_whitespace().any(|w| w == "2"), "got: {s2}");
+        assert!(s2.contains("tablets"), "got: {s2}");
+
+        let s3 = compress_line_shannon("Alice: I moved to 東京 last year.", &alias, &idf, 1.5, 14);
+        assert!(s3.contains("東京"), "got: {s3}");
     }
 }

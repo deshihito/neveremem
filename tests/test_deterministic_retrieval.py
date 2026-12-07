@@ -592,6 +592,38 @@ def test_shannon_pyramid_compression_high_density_500tok(tmp_path):
     assert (len(r.stdout) + 3) // 4 <= 505
 
 
+def test_shannon_compression_preserves_fullwidth_dates_ack_facts_digits_and_cjk(tmp_path):
+    """Shannon/IDF compression must not panic on fullwidth year headers and must keep ack-prefixed facts, 1-digit numbers, and embedded CJK."""
+    repo = tmp_path / "mem-shannon-edge"
+    chatter = [
+        f"Bob: Hey Alice! Hope you're doing well today! How have you been? Any fun updates #{i}?"
+        for i in range(1, 20)
+    ]
+    # 5 entries so total_raw_toks >> 3 * 500 (triggers Shannon pyramid) and facts sit in Tier 2+ compressed lines
+    facts = [
+        ("ep-1", "[Session 1: 8 May, ２０２３]", "Alice: Sure, I never eat peanuts. I like almonds."),
+        ("ep-2", "[Session 2: 9 May, 2023]", "Alice: I take 2 tablets with dinner every evening."),
+        ("ep-3", "[Session 3: 10 May, 2023]", "Alice: I moved to 東京 last year for a new design role."),
+        ("ep-4", "[Session 4: 11 May, 2023]", "Alice: Yesterday we adopted a rescue cat named Sora."),
+        ("ep-5", "[Session 5: 12 May, 2023]", "Alice: Last month I joined a weekend rowing club."),
+    ]
+    for eid, hdr, fact in facts:
+        body = "\n".join([hdr] + chatter[:9] + [fact] + chatter[9:])
+        _write_entry(repo, eid, etype="episode", subject="user", body=body)
+    assert run_script("build_index.py", repo).returncode == 0
+
+    r_fw = run_script(
+        "inject.py", repo, "--profile", "agent",
+        "--query", "When did Alice say she never eats peanuts and takes 2 tablets and moved to 東京?",
+        "--max-tokens", "500",
+    )
+    assert r_fw.returncode == 0, r_fw.stderr
+    assert "peanuts" in r_fw.stdout.lower()
+    assert "2" in r_fw.stdout
+    assert "東京" in r_fw.stdout
+
+
+
 
 
 
