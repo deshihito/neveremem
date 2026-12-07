@@ -1916,6 +1916,30 @@ pub fn run(args: &[String]) -> i32 {
                         render_bodies.insert(k, v);
                     }
                     related = sel;
+                    if cfg.hops > 0 && related.len() < cfg.max_related {
+                        let used_ids: HashSet<String> = related.iter().map(|e| e.id.clone()).collect();
+                        let adj = build_bidirectional_graph(&live_by_id);
+                        let neighbors = expand_neighbors(
+                            &related, &adj, &live_by_id, &excluded, &used_ids, cfg.hops, &order_pos,
+                        );
+                        let mut used_toks: usize = related
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| {
+                                estimate_tokens(&render_bodies[&e.id]) + if i > 0 { 1 } else { 0 }
+                            })
+                            .sum();
+                        for nb in neighbors {
+                            if related.len() >= cfg.max_related {
+                                break;
+                            }
+                            let nb_toks = estimate_tokens(&render_bodies[&nb.id]) + 1;
+                            if used_toks + nb_toks <= cfg.max_tokens {
+                                used_toks += nb_toks;
+                                related.push(nb);
+                            }
+                        }
+                    }
                     used_global_small_pack = true;
                 }
             }
