@@ -4,17 +4,45 @@
 - Progressive agent-mode browsing CLI (`ls / search / get`) and Python API
 """
 import json
+import os
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ROOT / "scripts"
+
+_SCRIPT_TO_CMD = {
+    "build_index.py": "index",
+    "validate.py": "validate",
+    "inject.py": "inject",
+    "decay.py": "decay",
+    "find_duplicates.py": "duplicates",
+    "consolidate_gate.py": "gate",
+    "prepare_consolidate.py": "prepare",
+}
+
+
+def _bin():
+    env = os.environ.get("NEVEREMEM_BIN")
+    if env:
+        return env
+    for cand in (
+        ROOT / "target" / "release" / "neveremem",
+        ROOT / "target" / "debug" / "neveremem",
+    ):
+        if cand.exists():
+            return str(cand)
+    return "neveremem"
 
 
 def run_script(name, *args):
+    if name == "browse.py":
+        return subprocess.run(
+            [_bin(), *map(str, args)],
+            capture_output=True, text=True,
+        )
+    cmd = _SCRIPT_TO_CMD.get(name, name)
     return subprocess.run(
-        [sys.executable, str(SCRIPTS / name), *map(str, args)],
+        [_bin(), cmd, *map(str, args)],
         capture_output=True, text=True,
     )
 
@@ -210,10 +238,7 @@ def test_generic_keywords_cannot_hijack_strong_body_bm25_in_tight_token_budget(t
     assert "refractor telescope" in res.stdout
 
 
-def test_browse_ls_search_get_cli_and_api(tmp_path):
-    sys.path.insert(0, str(ROOT))
-    import neveremem
-
+def test_browse_ls_search_get_cli(tmp_path):
     write_entry(
         tmp_path, "hiking-fact",
         "Caroline spends weekends hiking along steep granite ridges in the Alps.",
@@ -241,53 +266,45 @@ def test_browse_ls_search_get_cli_and_api(tmp_path):
     assert run_script("build_index.py", tmp_path).returncode == 0
 
     # ls (top-level and subtree)
-    rc, out, _ = neveremem.browse_ls(tmp_path, as_json=True)
-    assert rc == 0
-    ls_top = json.loads(out)
+    r = run_script("ls", tmp_path, "--json")
+    assert r.returncode == 0
+    ls_top = json.loads(r.stdout)
     assert ls_top["total"] == 2
     assert ls_top["domains"] == [{"domain": "caroline", "count": 2}]
 
-    rc, out, _ = neveremem.browse_ls(tmp_path, parent="caroline/hobbies", as_json=True)
-    assert rc == 0
-    ls_sub = json.loads(out)
+    r = run_script("ls", tmp_path, "--parent", "caroline/hobbies", "--json")
+    assert r.returncode == 0
+    ls_sub = json.loads(r.stdout)
     assert [e["id"] for e in ls_sub["entries"]] == ["hiking-fact"]
 
     # search with parent filter & keywords OR-boost (returns metadata only, not full body)
-    rc, out, _ = neveremem.browse_search(
-        tmp_path, "outdoor nature", parent="caroline/hobbies", as_json=True,
-    )
-    assert rc == 0
-    hits = json.loads(out)
+    r = run_script("search", tmp_path, "outdoor nature", "--parent", "caroline/hobbies", "--json")
+    assert r.returncode == 0
+    hits = json.loads(r.stdout)
     assert len(hits) == 1
     assert hits[0]["id"] == "hiking-fact"
     assert "body" not in hits[0]
 
     # search with archive included
-    rc, out, _ = neveremem.browse_search(
-        tmp_path, "Lake Geneva camping", parent="caroline/trips",
-        include_archive=True, as_json=True,
-    )
-    assert rc == 0
-    arch_hits = json.loads(out)
+    r = run_script("search", tmp_path, "Lake Geneva camping", "--parent", "caroline/trips", "--include-archive", "--json")
+    assert r.returncode == 0
+    arch_hits = json.loads(r.stdout)
     assert any(h["id"] == "archive:old-camping" for h in arch_hits)
 
     # get strips frontmatter completely and supports --with-related
-    rc, out, _ = neveremem.browse_get(tmp_path, ["hiking-fact"], with_related=True)
-    assert rc == 0
-    assert "steep granite ridges in the Alps" in out
-    assert "[related: alps-trip]" in out
-    assert "keywords:" not in out
-    assert "---" not in out
+    r = run_script("get", tmp_path, "hiking-fact", "--with-related")
+    assert r.returncode == 0
+    assert "steep granite ridges in the Alps" in r.stdout
+    assert "[related: alps-trip]" in r.stdout
+    assert "keywords:" not in r.stdout
+    assert "---" not in r.stdout
 
     # get rejects path traversal
-    rc_bad, _, err_bad = neveremem.browse_get(tmp_path, ["../index"])
-    assert rc_bad == 1
-    assert "not found" in err_bad
+    r_bad = run_script("get", tmp_path, "../index")
+    assert r_bad.returncode == 1
+    assert "not found" in r_bad.stderr
 
-    # unified python3 -m neveremem ls|search|get CLI
-    cli_res = subprocess.run(
-        [sys.executable, "-m", "neveremem", "search", str(tmp_path), "Pilatus"],
-        cwd=ROOT, capture_output=True, text=True,
-    )
+    # search plain text output
+    cli_res = run_script("search", tmp_path, "Pilatus")
     assert cli_res.returncode == 0
     assert "alps-trip" in cli_res.stdout

@@ -1,7 +1,7 @@
 use std::env;
 use std::process;
 
-use neveremem_rs::{
+use neveremem::{
     browse, build_index, consolidate_gate, decay, find_duplicates, inject, prepare_consolidate,
     validate,
 };

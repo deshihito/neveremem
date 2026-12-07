@@ -5,19 +5,42 @@ Each test builds a throwaway memory repo in tmp_path and drives the
 scripts as subprocesses, the same way an operator would.
 """
 import json
+import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ROOT / "scripts"
 MINI = ROOT / "examples" / "mini"
+
+_SCRIPT_TO_CMD = {
+    "build_index.py": "index",
+    "validate.py": "validate",
+    "inject.py": "inject",
+    "decay.py": "decay",
+    "find_duplicates.py": "duplicates",
+    "consolidate_gate.py": "gate",
+    "prepare_consolidate.py": "prepare",
+}
+
+
+def _bin():
+    env = os.environ.get("NEVEREMEM_BIN")
+    if env:
+        return env
+    for cand in (
+        ROOT / "target" / "release" / "neveremem",
+        ROOT / "target" / "debug" / "neveremem",
+    ):
+        if cand.exists():
+            return str(cand)
+    return "neveremem"
 
 
 def run(script, *args):
+    cmd = _SCRIPT_TO_CMD.get(script, script)
     return subprocess.run(
-        [sys.executable, str(SCRIPTS / script), *map(str, args)],
+        [_bin(), cmd, *map(str, args)],
         capture_output=True, text=True)
 
 
@@ -453,16 +476,6 @@ def test_inject_surface_before_settled_and_related_expansion(tmp_path):
     r2 = run("inject.py", repo2, "京都")
     assert r2.returncode == 0
     assert "新幹線の時刻表" in r2.stdout
-
-
-def test_frontmatter_strict_delimiter(tmp_path):
-    sys.path.insert(0, str(SCRIPTS))
-    from frontmatter import parse_entry
-    text = "---\nid: test-id\nnote: ---not-end\n---\n\nbody text\n"
-    fm, body = parse_entry(text)
-    assert fm["id"] == "test-id"
-    assert fm["note"] == "---not-end"
-    assert body == "body text"
 
 
 def test_find_duplicates(tmp_path):

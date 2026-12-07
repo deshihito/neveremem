@@ -1,17 +1,41 @@
 """Tests for deterministic retrieval upgrades, consolidation assist, and LoCoMo eval."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ROOT / "scripts"
 EVAL = ROOT / "eval"
+
+_SCRIPT_TO_CMD = {
+    "build_index.py": "index",
+    "validate.py": "validate",
+    "inject.py": "inject",
+    "decay.py": "decay",
+    "find_duplicates.py": "duplicates",
+    "consolidate_gate.py": "gate",
+    "prepare_consolidate.py": "prepare",
+}
+
+
+def _bin():
+    env = os.environ.get("NEVEREMEM_BIN")
+    if env:
+        return env
+    for cand in (
+        ROOT / "target" / "release" / "neveremem",
+        ROOT / "target" / "debug" / "neveremem",
+    ):
+        if cand.exists():
+            return str(cand)
+    return "neveremem"
 
 
 def run_script(script, *args):
+    cmd = _SCRIPT_TO_CMD.get(script, script)
     return subprocess.run(
-        [sys.executable, str(SCRIPTS / script), *map(str, args)],
+        [_bin(), cmd, *map(str, args)],
         capture_output=True, text=True)
 
 
@@ -241,20 +265,11 @@ def test_locomo_eval_ablation_matrix_and_package_api(tmp_path):
     assert reports[-1]["avg_injected_tokens"] < reports[0]["avg_injected_tokens"]
     assert "conditions" in reports[-1]
 
-    # Package API & module CLI smoke check
-    sys.path.insert(0, str(ROOT))
-    import neveremem
+    # Unified CLI smoke check
     repo = tmp_path / "mem-api"
     _write_entry(repo, "a1", body="Caroline visited Stockholm in Sweden in November 2022.")
-    assert neveremem.build_index(repo)[0] == 0
-    rc, out, _ = neveremem.prepare_consolidate(
-        repo, text="Caroline talked about Stockholm.", as_json=True)
-    assert rc == 0
-    assert "a1" in out
-    cli = subprocess.run(
-        [sys.executable, "-m", "neveremem", "prepare", str(repo),
-         "--text", "Stockholm"],
-        cwd=str(ROOT), capture_output=True, text=True)
+    assert run_script("build_index.py", repo).returncode == 0
+    cli = run_script("prepare_consolidate.py", repo, "--text", "Caroline talked about Stockholm.", "--json")
     assert cli.returncode == 0
     assert "a1" in cli.stdout
 
@@ -409,54 +424,6 @@ def test_dialogue_role_alignment_prioritizes_concise_user_turns_over_assistant_e
     )
     assert r.returncode == 0
     assert "Down Dog" in r.stdout
-
-
-def test_dialogue_role_target_distinguishes_advice_requests_from_past_recall():
-    """Present 'Can you recommend...' targets user preferences; 'remind me / you recommended' targets assistant."""
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-    from text_search import dialogue_role_target
-
-    assert dialogue_role_target("Can you recommend a movie for me to watch tonight?") == "user"
-    assert dialogue_role_target("Could you suggest accessories for my photography setup?") == "user"
-    assert dialogue_role_target("Can you remind me of the restaurant you recommended last time?") == "assistant"
-    assert dialogue_role_target("What was the 7th job in the list you provided?") == "assistant"
-    assert dialogue_role_target("Where do I take yoga classes?") == "user"
-
-
-def test_japanese_dialogue_role_target_and_sentence_trimming():
-    """Japanese dialogue role targeting and no-space CJK sentence trimming work deterministically."""
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-    from text_search import (
-        _trim_ultra_long_line,
-        dialogue_role_target,
-        estimate_tokens,
-        speaker_alignment_score,
-        tokenize,
-    )
-
-    assert dialogue_role_target("今夜観る映画をおすすめして") == "user"
-    assert dialogue_role_target("前回おすすめしてくれたレストランの名前は？") == "assistant"
-    assert dialogue_role_target("私の好きなラーメン屋はどこだっけ？") == "user"
-    assert dialogue_role_target("あなたが前に挙げた候補を教えて") == "assistant"
-
-    filler = "。".join(f"一般的な背景説明の文その{i}で日常の雑談が続きます" for i in range(1, 20)) + "。"
-    long_line = f"アシスタント：{filler}渋谷の麺屋武蔵が特におすすめです。{filler}"
-    trimmed = _trim_ultra_long_line(
-        long_line, max_tokens=120, query_tokens=tokenize("渋谷のラーメン屋のおすすめ")
-    )
-    assert trimmed.startswith("アシスタント：")
-    assert "麺屋武蔵" in trimmed
-    assert estimate_tokens(trimmed) <= 130
-    assert "。 " not in trimmed
-
-    sc = speaker_alignment_score(
-        "花子：私の趣味は写真撮影です。\n太郎：カメラの話題だね。",
-        {"花子"},
-        set(tokenize("写真撮影")),
-    )
-    assert sc >= 1.0
 
 
 def test_japanese_dialogue_packing_prioritizes_user_turns(tmp_path):

@@ -1,21 +1,45 @@
 """Tests for Phase 1-3 features and fatrag integration (stdlib only)."""
 import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ROOT / "scripts"
 EVAL = ROOT / "eval"
 MINI = ROOT / "examples" / "mini"
 MULTI = ROOT / "examples" / "multi"
 PERSONA = ROOT / "examples" / "persona"
 
+_SCRIPT_TO_CMD = {
+    "build_index.py": "index",
+    "validate.py": "validate",
+    "inject.py": "inject",
+    "decay.py": "decay",
+    "find_duplicates.py": "duplicates",
+    "consolidate_gate.py": "gate",
+    "prepare_consolidate.py": "prepare",
+}
+
+
+def _bin():
+    env = os.environ.get("NEVEREMEM_BIN")
+    if env:
+        return env
+    for cand in (
+        ROOT / "target" / "release" / "neveremem",
+        ROOT / "target" / "debug" / "neveremem",
+    ):
+        if cand.exists():
+            return str(cand)
+    return "neveremem"
+
 
 def run_script(script, *args):
+    cmd = _SCRIPT_TO_CMD.get(script, script)
     return subprocess.run(
-        [sys.executable, str(SCRIPTS / script), *map(str, args)],
+        [_bin(), cmd, *map(str, args)],
         capture_output=True, text=True)
 
 
@@ -231,21 +255,12 @@ def test_build_index_max_chars_budget(tmp_path):
     assert list((repo / "index").glob("*.md"))
 
 
-def test_python_package_api_and_module_cli(tmp_path):
-    sys.path.insert(0, str(ROOT))
-    import neveremem
-
+def test_unified_cli_validate_and_inject(tmp_path):
     repo = _copy_example(MINI, tmp_path / "mem-pkg")
-    rc, out, err = neveremem.validate(repo)
-    assert rc == 0, err
-    assert "failures=0" in out
+    r = run_script("validate.py", repo)
+    assert r.returncode == 0, r.stderr
+    assert "failures=0" in r.stdout
 
-    rc2, out2, _ = neveremem.inject(repo, query="京都旅行の予定")
-    assert rc2 == 0
-    assert "京都旅行の計画を一緒に立てた" in out2
-
-    cli = subprocess.run(
-        [sys.executable, "-m", "neveremem", "validate", str(repo)],
-        cwd=str(ROOT), capture_output=True, text=True)
-    assert cli.returncode == 0
-    assert "failures=0" in cli.stdout
+    r2 = run_script("inject.py", repo, "--query", "京都旅行の予定")
+    assert r2.returncode == 0
+    assert "京都旅行の計画を一緒に立てた" in r2.stdout

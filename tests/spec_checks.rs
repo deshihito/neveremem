@@ -1,8 +1,9 @@
-use neveremem_rs::frontmatter::{dump_entry, fm_get_str, parse_entry, parse_unicode_int, parse_unicode_uint, FmValue, Frontmatter};
-use neveremem_rs::text_search::{
-    dialogue_role_target, estimate_tokens, extract_temporal_signals, normalize, temporal_match_boost, tokenize,
+use neveremem::frontmatter::{dump_entry, fm_get_str, parse_entry, parse_unicode_int, parse_unicode_uint, FmValue, Frontmatter};
+use neveremem::text_search::{
+    dialogue_role_target, estimate_tokens, extract_temporal_signals, normalize,
+    speaker_alignment_score, temporal_match_boost, tokenize,
 };
-use neveremem_rs::util::{sha256_hex, SimpleDate};
+use neveremem::util::{sha256_hex, SimpleDate};
 
 #[test]
 fn frontmatter_roundtrip_and_field_order() {
@@ -59,4 +60,29 @@ fn unicode_casefold_fullwidth_int_and_safe_temporal_slicing() {
     fm.insert("event_date".to_string(), FmValue::Str("2026-０４".to_string()));
     let sigs = extract_temporal_signals("April 2026");
     let _ = temporal_match_boost(&fm, "April 2026", &sigs);
+}
+
+#[test]
+fn frontmatter_strict_delimiter_and_japanese_role_and_speaker_alignment() {
+    let text = "---\nid: test-id\nnote: ---not-end\n---\n\nbody text\n";
+    let (fm, body) = parse_entry(text);
+    assert_eq!(fm_get_str(&fm, "id"), "test-id");
+    assert_eq!(fm_get_str(&fm, "note"), "---not-end");
+    assert_eq!(body, "body text");
+
+    assert_eq!(dialogue_role_target("Can you recommend a movie for me to watch tonight?"), Some("user"));
+    assert_eq!(dialogue_role_target("Could you suggest accessories for my photography setup?"), Some("user"));
+    assert_eq!(dialogue_role_target("Can you remind me of the restaurant you recommended last time?"), Some("assistant"));
+    assert_eq!(dialogue_role_target("What was the 7th job in the list you provided?"), Some("assistant"));
+    assert_eq!(dialogue_role_target("Where do I take yoga classes?"), Some("user"));
+
+    assert_eq!(dialogue_role_target("今夜観る映画をおすすめして"), Some("user"));
+    assert_eq!(dialogue_role_target("前回おすすめしてくれたレストランの名前は？"), Some("assistant"));
+    assert_eq!(dialogue_role_target("私の好きなラーメン屋はどこだっけ？"), Some("user"));
+    assert_eq!(dialogue_role_target("あなたが前に挙げた候補を教えて"), Some("assistant"));
+
+    let q_speakers: std::collections::HashSet<String> = ["花子".to_string()].into_iter().collect();
+    let q_toks: std::collections::HashSet<String> = tokenize("写真撮影").into_iter().collect();
+    let sc = speaker_alignment_score("花子：私の趣味は写真撮影です。\n太郎：カメラの話題だね。", &q_speakers, &q_toks);
+    assert!(sc >= 1.0);
 }
