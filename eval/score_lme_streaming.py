@@ -33,6 +33,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--conversations", required=True)
     ap.add_argument("--facts-dir", required=True)
+    ap.add_argument("--facts-pattern", default="facts_{qi:04d}.json",
+                    help="per-item facts filename pattern (e.g. '{qi}.json')")
     ap.add_argument("--inject-dir", required=True)
     ap.add_argument("--out-json")
     args = ap.parse_args()
@@ -46,7 +48,7 @@ def main() -> int:
     missing = 0
     for qi, item in enumerate(data):
         qid = item["question_id"]
-        facts_path = facts_dir / f"facts_{qi:04d}.json"
+        facts_path = facts_dir / args.facts_pattern.format(qi=qi)
         facts_all = json.loads(facts_path.read_text(encoding="utf-8"))
         conv_facts = facts_all[qid]
         fact_lines: dict[str, set[str]] = {}
