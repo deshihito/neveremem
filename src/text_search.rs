@@ -266,7 +266,26 @@ pub fn stem_en(word: &str) -> String {
     word.to_string()
 }
 
+/// Negation words that the standard tokenizer drops as stopwords. They are
+/// semantically load-bearing (an affirmative and a negated statement are
+/// different evidence), so the dedup tokenizer keeps them, emitted with a
+/// `neg:` marker. `stem_en` is the identity on every word in this list.
+pub const NEGATION_WORDS: &[&str] = &["no", "not", "never", "nor", "cannot"];
+
 pub fn tokenize(text: &str) -> Vec<String> {
+    tokenize_impl(text, false)
+}
+
+/// Tokenizer variant for duplicate-evidence decisions: identical to
+/// `tokenize`, except single-digit numbers and negation words survive.
+/// Dropping them made "$4" vs "$8" (and a negated vs affirmative pair)
+/// indistinguishable to the dedup containment rules, which then silently
+/// suppressed one of two distinct evidence lines.
+pub fn tokenize_dedup(text: &str) -> Vec<String> {
+    tokenize_impl(text, true)
+}
+
+fn tokenize_impl(text: &str, keep_critical: bool) -> Vec<String> {
     let norm = normalize(text);
     let mut tokens = Vec::new();
     let en_sw = en_stopwords();
@@ -274,6 +293,20 @@ pub fn tokenize(text: &str) -> Vec<String> {
 
     for m in latin_word_re().find_iter(&norm) {
         let w = m.as_str();
+        if keep_critical
+            && (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit())
+                || NEGATION_WORDS.contains(&w))
+        {
+            if NEGATION_WORDS.contains(&w) {
+                // Mark negations on the RAW word: the stemmer maps
+                // unrelated words onto negation stems ("noted" -> "not"),
+                // so a post-stem check cannot tell them apart.
+                tokens.push(format!("neg:{}", stem_en(w)));
+            } else {
+                tokens.push(stem_en(w));
+            }
+            continue;
+        }
         if w.len() < 2 || en_sw.contains(w) {
             continue;
         }
