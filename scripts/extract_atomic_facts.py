@@ -834,6 +834,112 @@ def extract_conversation_facts(conv: dict[str, Any], conv_idx: int) -> list[dict
     return facts
 
 
+FACET_LEXICON: dict[str, set[str]] = {
+    "identity": {
+        "transgender", "lgbtq", "identity", "identif", "woman", "man", "pronoun", "hometown",
+        "origin", "born", "grew", "country", "sweden", "swedish", "heritage", "culture",
+        "religious", "faith", "church", "personality", "thoughtful", "authentic", "driven",
+        "creative", "empathetic", "supportive", "caring", "kind", "adventurous", "resilient",
+        "brave", "optimistic", "determined", "passionate", "introvert", "extrovert",
+    },
+    "family": {
+        "family", "kid", "kids", "child", "children", "son", "daughter", "husband", "wife",
+        "partner", "spouse", "boyfriend", "girlfriend", "parent", "mom", "mother", "dad",
+        "father", "brother", "sister", "sibling", "aunt", "uncle", "cousin", "grandma",
+        "grandpa", "adopt", "adoption", "dog", "cat", "pet", "puppy", "kitten", "married",
+        "wedding", "divorce", "pregnant", "baby",
+    },
+    "career": {
+        "career", "job", "work", "working", "profession", "counseling", "counselor",
+        "mental", "health", "therapy", "therapist", "psycholog", "school", "college",
+        "university", "degree", "study", "studying", "education", "research", "business",
+        "company", "office", "studio", "startup", "boss", "colleague", "coworker",
+        "promote", "promotion", "interview", "intern", "teach", "teacher", "engineer",
+        "doctor", "nurse", "lawyer", "writer", "author", "photographer", "veterinarian",
+        "mentor", "volunteer", "volunteering", "nonprofit", "charity",
+    },
+    "activities": {
+        "hobby", "hobbies", "activity", "activities", "pottery", "clay", "painting", "paint",
+        "draw", "drawing", "sketch", "art", "craft", "camping", "camp", "hiking", "hike",
+        "swimming", "swim", "running", "run", "marathon", "jog", "jogging", "cycling", "bike",
+        "yoga", "gym", "workout", "fitness", "dance", "dancing", "sing", "singing", "guitar",
+        "piano", "violin", "instrument", "garden", "gardening", "cooking", "baking", "sewing",
+        "knitting", "photography", "photo", "fishing", "kayak", "ski", "surf", "climb",
+        "climbing", "soccer", "basketball", "tennis", "golf", "chess", "game", "gaming",
+    },
+    "places": {
+        "beach", "mountain", "mountains", "forest", "woods", "park", "lake", "river", "ocean",
+        "museum", "gallery", "library", "cafe", "coffee", "restaurant", "bar", "hotel",
+        "resort", "city", "town", "village", "island", "country", "state", "trip", "travel",
+        "traveling", "vacation", "holiday", "roadtrip", "road", "visit", "visited", "visiting",
+        "move", "moved", "moving", "lived", "living", "abroad", "europe", "asia", "paris",
+        "london", "tokyo", "york", "california", "florida", "texas", "sweden", "italy",
+        "spain", "france", "japan", "canada", "mexico", "australia", "germany",
+    },
+    "media": {
+        "book", "books", "read", "reading", "novel", "author", "story", "stories", "poem",
+        "poetry", "movie", "movies", "film", "show", "series", "episode", "documentary",
+        "netflix", "music", "song", "songs", "band", "concert", "festival", "album",
+        "singer", "artist", "musician", "podcast", "radio", "theater", "theatre", "play",
+        "musical", "opera", "exhibit", "exhibition",
+    },
+    "events": {
+        "parade", "pride", "speech", "talk", "conference", "workshop", "class", "classes",
+        "opening", "launch", "party", "celebration", "birthday", "anniversary", "graduation",
+        "award", "prize", "competition", "contest", "race", "tournament", "accident",
+        "surgery", "hospital", "injury", "funeral", "memorial", "picnic", "barbecue",
+        "bbq", "dinner", "reunion", "festival", "fair", "market", "retreat",
+    },
+    "preferences": {
+        "favorite", "favourite", "prefer", "prefers", "food", "foods", "dish", "cuisine",
+        "pizza", "pasta", "sushi", "coffee", "tea", "wine", "beer", "chocolate", "cake",
+        "vegan", "vegetarian", "allergic", "allergy", "diet", "color", "colour", "season",
+        "dream", "dreams", "goal", "goals", "plan", "plans", "planning", "wish", "hope",
+        "bucket", "dislike", "hate", "avoid", "afraid", "fear",
+    },
+}
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "unknown"
+
+
+def _classify_fact_facets(fobj: dict[str, Any]) -> list[str]:
+    """Assign 0..2 domain-independent human-memory facets to an atomic fact."""
+    txt = f"{fobj.get('fact', '')} {fobj.get('verbatim', '')}".lower()
+    words = set(re.findall(r"[a-z0-9]+", txt))
+    stems = {_stem(w) for w in words}
+    toks = words | stems
+    scored: list[tuple[int, str]] = []
+    for facet, lex in FACET_LEXICON.items():
+        hits = len(toks & lex)
+        if hits > 0:
+            scored.append((hits, facet))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [f for _, f in scored[:2]]
+
+
+def _compact_facet_line(fobj: dict[str, Any]) -> str:
+    """Render an ultra-compact (<= 16 tok) chronological line for a materialized facet card."""
+    ev_date = (fobj.get("event_date") or "").strip()
+    rendered = fobj["rendered"].strip()
+    # Strip redundant leading "Speaker: " inside speaker-scoped facet card
+    spk = (fobj.get("speaker") or "").strip()
+    if spk:
+        rendered = re.sub(rf"^{re.escape(spk)}:\s*", "", rendered, flags=re.IGNORECASE)
+    # Keep concise (<= 96 chars) while retaining date & verbatim
+    if len(rendered) > 96:
+        verb = (fobj.get("verbatim") or "").strip()
+        base = " ".join(rendered.split()[:12]).strip(" ,;:-")
+        if verb and verb.lower() not in base.lower():
+            rendered = f'{base} "{verb}"'
+        else:
+            rendered = base
+    if ev_date and ev_date.lower() not in rendered.lower():
+        return f"[{ev_date}] {rendered}"
+    return rendered
+
+
 def write_neveremem_repos(
     data: list[dict[str, Any]],
     facts_by_conv: dict[str, list[dict[str, Any]]],
@@ -841,6 +947,7 @@ def write_neveremem_repos(
     out_hybrid_dir: Path | None,
     episodes_base_dir: Path | None,
     neveremem_bin: str | None,
+    materialize_facets: bool = False,
 ) -> None:
     """Materialize neveremem repos (atomic-only and/or atomic+episodes) and run distill/index."""
     for ci, conv in enumerate(data):
@@ -889,6 +996,81 @@ def write_neveremem_repos(
                 )
                 (entries_dir / f"{eid}.md").write_text(fm + "\n".join(lines) + "\n", encoding="utf-8")
 
+            if materialize_facets:
+                # Stage 2: Materialize Entity x Facet aggregation cards (agg-<speaker>-<facet>.md)
+                # Collapses multi-session C1/C3 evidence (p^k) into co-located chronological fact cards.
+                by_spk_facet: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+                for fobj in conv_facts:
+                    spk = (fobj.get("speaker") or "").strip()
+                    if not spk:
+                        continue
+                    for facet in _classify_fact_facets(fobj):
+                        by_spk_facet[(spk, facet)].append(fobj)
+
+                for (spk, facet), f_list in sorted(by_spk_facet.items()):
+                    if len(f_list) < 2:
+                        continue
+                    # Prioritize high-signal origins first, then chronological session order
+                    origin_prio = {
+                        "observation_repaired": 0,
+                        "reextracted_omission": 1,
+                        "reextracted_image": 2,
+                        "fidelity_gate_repair": 3,
+                        "reextracted_sentence": 4,
+                    }
+                    ordered = sorted(
+                        f_list,
+                        key=lambda x: (int(x["session"]), origin_prio.get(x.get("origin", ""), 5)),
+                    )
+                    card_lines = [f"[{spk} — {facet} timeline]"]
+                    kept_stems: list[set[str]] = []
+                    rel_snums: set[int] = set()
+                    kw_counter: dict[str, int] = defaultdict(int)
+                    for fobj in ordered:
+                        ln = _compact_facet_line(fobj)
+                        st = _concrete_stems(ln, {spk.lower()})
+                        if not st:
+                            continue
+                        # Deduplicate near-identical claims across sessions inside the facet card
+                        if any(
+                            len(st & prev) / max(1, min(len(st), len(prev))) >= 0.72
+                            for prev in kept_stems
+                        ):
+                            continue
+                        kept_stems.append(st)
+                        card_lines.append(ln)
+                        rel_snums.add(int(fobj["session"]))
+                        for w in re.findall(r"[a-z0-9]+", ln.lower()):
+                            if len(w) > 2 and w not in STOP_WORDS and w not in SENTIMENT_FILLER:
+                                kw_counter[w] += 1
+                        if len(card_lines) >= 28:
+                            break
+                    if len(card_lines) < 3:
+                        continue
+                    eid = f"agg-{_slug(spk)}-{facet}"
+                    rel_list = [f"facts-s{s:02d}" for s in sorted(rel_snums)[:16]]
+                    top_kws = [spk.lower(), facet] + [
+                        k for k, _ in sorted(kw_counter.items(), key=lambda x: (-x[1], x[0]))[:18]
+                        if k not in {spk.lower(), facet}
+                    ]
+                    kw_yaml = "[" + ", ".join(top_kws) + "]"
+                    rel_yaml = "[" + ", ".join(rel_list) + "]"
+                    fm = (
+                        f"---\n"
+                        f"id: {eid}\n"
+                        f"type: fact\n"
+                        f"subject: {_slug(spk)}\n"
+                        f"updated: 2024-01-01\n"
+                        f"salience: 5\n"
+                        f"status: active\n"
+                        f"keywords: {kw_yaml}\n"
+                        f"related: {rel_yaml}\n"
+                        f"---\n\n"
+                    )
+                    (entries_dir / f"{eid}.md").write_text(
+                        fm + "\n".join(card_lines) + "\n", encoding="utf-8"
+                    )
+
         if out_atomic_dir is not None:
             repo = out_atomic_dir / f"conv_{ci}"
             if repo.exists():
@@ -907,11 +1089,12 @@ def write_neveremem_repos(
                 if src_ep is not None and src_ep.exists():
                     shutil.copytree(src_ep, repo)
             else:
-                # In-place update: remove stale fact cards while preserving existing episodes
+                # In-place update: remove stale fact/facet cards while preserving existing episodes
                 entries_dir = repo / "entries"
                 if entries_dir.exists():
-                    for old_fact in entries_dir.glob("facts-s*.md"):
-                        old_fact.unlink()
+                    for pattern in ("facts-s*.md", "agg-*.md"):
+                        for old_fact in entries_dir.glob(pattern):
+                            old_fact.unlink()
             write_fact_entries(repo, prefix="facts-s", etype="fact", salience=4, link_ep=True)
             if neveremem_bin:
                 subprocess.run([neveremem_bin, "distill", str(repo), "--all", "--json"], capture_output=True, text=True, check=True)
@@ -925,6 +1108,7 @@ def main() -> int:
     ap.add_argument("--out-hybrid-repos", help="Optional directory to materialize atomic+episodes neveremem repos")
     ap.add_argument("--episodes-from", help="Source distilled episode repos directory (for --out-hybrid-repos)")
     ap.add_argument("--neveremem-bin", default="", help="Path to neveremem binary to run distill/index")
+    ap.add_argument("--materialize-facets", action="store_true", help="Opt-in: materialize Entity x Facet agg-*.md cards")
     ap.add_argument("--report", action="store_true", help="Print before/after fidelity gate report")
     args = ap.parse_args()
 
@@ -952,6 +1136,7 @@ def main() -> int:
             Path(args.out_hybrid_repos) if args.out_hybrid_repos else None,
             Path(args.episodes_from) if args.episodes_from else None,
             args.neveremem_bin or None,
+            materialize_facets=args.materialize_facets,
         )
 
     if args.report:

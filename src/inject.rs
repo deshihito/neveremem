@@ -1683,6 +1683,7 @@ fn critical_conflict(a: &HashSet<String>, b: &HashSet<String>) -> bool {
 #[derive(Debug, Clone)]
 struct PickedLine {
     is_fact_card: bool,
+    is_agg: bool,
     stems: HashSet<String>,
     verbatim_stems: Vec<HashSet<String>>,
 }
@@ -1705,6 +1706,7 @@ fn is_duplicate_line(
     cand_stems: &HashSet<String>,
     cand_verbatim: &[HashSet<String>],
     cand_is_fact: bool,
+    cand_is_agg: bool,
     picked: &[PickedLine],
 ) -> bool {
     for p in picked {
@@ -1732,7 +1734,7 @@ fn is_duplicate_line(
         }
         if cand_stems.len() >= 4 && p.stems.len() >= 4 {
             let containment = containment_ratio(cand_stems, &p.stems);
-            if cand_is_fact != p.is_fact_card {
+            if cand_is_fact != p.is_fact_card || cand_is_agg != p.is_agg {
                 if containment >= 0.72 {
                     return true;
                 }
@@ -1906,6 +1908,99 @@ fn entity_expansion_candidates(
     adds
 }
 
+/// Opt-in Cross-Encoder reranker configuration (`--rerank-cmd` / `--rerank-url`).
+struct RerankConfig {
+    cmd: Option<String>,
+    url: Option<String>,
+    top_n: usize,
+    weight: f64,
+}
+
+fn parse_rerank_scores(raw: &str, expected: usize) -> Option<Vec<f64>> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let arr = v.as_array()?;
+    if arr.len() != expected {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected);
+    for x in arr {
+        let f = x.as_f64()?;
+        if !f.is_finite() {
+            return None;
+        }
+        out.push(f);
+    }
+    Some(out)
+}
+
+fn call_reranker_http(url: &str, payload: &str, expected: usize) -> Option<Vec<f64>> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let stripped = url.strip_prefix("http://")?;
+    let (host_port, path) = match stripped.find('/') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, "/"),
+    };
+    let mut stream = TcpStream::connect(host_port).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
+        host_port,
+        payload.len(),
+        payload
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).ok()?;
+    let (_, body) = resp.split_once("\r\n\r\n")?;
+    parse_rerank_scores(body, expected)
+}
+
+fn call_reranker_cmd(cmd: &str, payload: &str, expected: usize) -> Option<Vec<f64>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload.as_bytes()).ok()?;
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8(out.stdout).ok()?;
+    parse_rerank_scores(&txt, expected)
+}
+
+fn call_reranker(cfg: &RerankConfig, query: &str, passages: &[String]) -> Option<Vec<f64>> {
+    if passages.is_empty() {
+        return Some(Vec::new());
+    }
+    let payload = serde_json::json!({
+        "query": query,
+        "passages": passages,
+    })
+    .to_string();
+    if let Some(ref url) = cfg.url {
+        return call_reranker_http(url, &payload, passages.len());
+    }
+    if let Some(ref cmd) = cfg.cmd {
+        return call_reranker_cmd(cmd, &payload, passages.len());
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_global_small_budget(
     direct: &[EntryMeta],
@@ -1917,6 +2012,7 @@ fn pack_global_small_budget(
     budget: usize,
     max_related: usize,
     hybrid: Option<&HybridContext>,
+    rerank: Option<&RerankConfig>,
 ) -> Option<(Vec<EntryMeta>, HashMap<String, String>)> {
     if direct.is_empty() || budget == 0 || det.effective_q_set.is_empty() {
         return None;
@@ -1930,9 +2026,10 @@ fn pack_global_small_budget(
     let mut cand_entries: Vec<&EntryMeta> = Vec::new();
     let mut non_agg_cnt = 0usize;
     let mut agg_cnt = 0usize;
+    let agg_cap = if hybrid.is_some() || rerank.is_some() { 6usize } else { 4usize };
     for e in direct {
         if e.id.starts_with("agg-") {
-            if agg_cnt < 4 {
+            if agg_cnt < agg_cap {
                 cand_entries.push(e);
                 agg_cnt += 1;
             }
@@ -1940,7 +2037,7 @@ fn pack_global_small_budget(
             cand_entries.push(e);
             non_agg_cnt += 1;
         }
-        if non_agg_cnt >= max_non_agg && agg_cnt >= 4 {
+        if non_agg_cnt >= max_non_agg && agg_cnt >= agg_cap {
             break;
         }
     }
@@ -2476,7 +2573,65 @@ fn pack_global_small_budget(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    cand_lines.truncate(if hybrid.is_some() { 180 } else { 130 });
+    cand_lines.truncate(if rerank.is_some() {
+        220
+    } else if hybrid.is_some() {
+        180
+    } else {
+        130
+    });
+
+    // Opt-in Cross-Encoder reranking on top candidate lines
+    if let Some(rcfg) = rerank {
+        let n_rr = rcfg.top_n.min(cand_lines.len());
+        if n_rr >= 2 {
+            let passages: Vec<String> = cand_lines[..n_rr]
+                .iter()
+                .map(|((eid, li), _)| {
+                    let ln = &entry_lines[eid][*li];
+                    if *li > 0 && entry_has_hdr.get(eid).copied().unwrap_or(false) {
+                        format!("{} | {}", entry_lines[eid][0], ln)
+                    } else {
+                        ln.clone()
+                    }
+                })
+                .collect();
+            if let Some(ce_scores) = call_reranker(rcfg, raw_query, &passages) {
+                let mut ce_order: Vec<(usize, f64)> =
+                    ce_scores.iter().copied().enumerate().collect();
+                ce_order.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                let mut ce_rank = vec![n_rr; n_rr];
+                for (rk, &(idx, _)) in ce_order.iter().enumerate() {
+                    ce_rank[idx] = rk + 1;
+                }
+                let base_max = cand_lines[..n_rr]
+                    .iter()
+                    .map(|(_, s)| *s)
+                    .fold(1e-9f64, f64::max);
+                let w = rcfg.weight.clamp(0.0, 1.0);
+                for idx in 0..n_rr {
+                    let base_norm = (cand_lines[idx].1 / base_max).clamp(0.0, 1.0);
+                    let sig = 1.0 / (1.0 + (-ce_scores[idx]).exp());
+                    let rrf = 20.0 / (20.0 + ce_rank[idx] as f64);
+                    let ce_comb = 0.65 * sig + 0.35 * rrf;
+                    cand_lines[idx].1 = ((1.0 - w) * base_norm + w * ce_comb) * 100.0;
+                }
+                // Keep any tail beyond n_rr below the reranked pool
+                for idx in n_rr..cand_lines.len() {
+                    cand_lines[idx].1 = (cand_lines[idx].1 / base_max).clamp(0.0, 1.0) * (1.0 - w) * 50.0;
+                }
+                cand_lines.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+            }
+        }
+    }
 
     // Precompute verbatim-span stem sets per candidate line (dedup: a fact
     // line and the episode line of its source turn share the quoted span)
@@ -2504,7 +2659,7 @@ fn pack_global_small_budget(
             let ln = &entry_lines[eid][*li];
             let clean = compact_image_tags(ln);
             tier1_map.insert((eid.clone(), *li), clean.clone());
-            if entry_is_compact.contains(eid) && estimate_tokens(&clean) <= 16 {
+            if entry_is_compact.contains(eid) && estimate_tokens(&clean) <= 22 {
                 tier2_map.insert((eid.clone(), *li), clean.clone());
                 tier3_map.insert((eid.clone(), *li), clean);
             } else {
@@ -2556,12 +2711,13 @@ fn pack_global_small_budget(
             // source turn via verbatim span, or near-duplicate content) so
             // the budget never pays twice for the same evidence
             let is_fact_card = entry_is_compact.contains(eid);
+            let is_agg = eid.starts_with("agg-");
             if let Some(cand_stems) = line_dedup_stems.get(&(eid.clone(), *li)) {
                 let cand_verbatim: &[HashSet<String>] = line_verbatim_stems
                     .get(&(eid.clone(), *li))
                     .map(|v| v.as_slice())
                     .unwrap_or(&[]);
-                if is_duplicate_line(cand_stems, cand_verbatim, is_fact_card, &picked_lines) {
+                if is_duplicate_line(cand_stems, cand_verbatim, is_fact_card, is_agg, &picked_lines) {
                     continue;
                 }
             }
@@ -2674,6 +2830,7 @@ fn pack_global_small_budget(
             if tset.len() >= 4 || !verb.is_empty() {
                 picked_lines.push(PickedLine {
                     is_fact_card: entry_is_compact.contains(&eid),
+                    is_agg: eid.starts_with("agg-"),
                     stems: tset.clone(),
                     verbatim_stems: verb,
                 });
@@ -3023,6 +3180,10 @@ pub fn run(args: &[String]) -> i32 {
     let mut query_vec_arg: Option<String> = None;
     let mut embed_cmd_arg: Option<String> = None;
     let mut hybrid_weight: f64 = 0.60;
+    let mut rerank_cmd_arg: Option<String> = None;
+    let mut rerank_url_arg: Option<String> = None;
+    let mut rerank_top: usize = 100;
+    let mut rerank_weight: f64 = 0.78;
     let mut keywords: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -3120,6 +3281,28 @@ pub fn run(args: &[String]) -> i32 {
                 match args[i].parse::<f64>() {
                     Ok(v) if (0.0..=1.0).contains(&v) => hybrid_weight = v,
                     _ => { eprintln!("error: invalid --hybrid-weight (expected 0.0..=1.0)"); return 2; }
+                }
+            }
+            "--rerank-cmd" => {
+                i += 1; if i >= args.len() { return 2; }
+                rerank_cmd_arg = Some(args[i].clone());
+            }
+            "--rerank-url" => {
+                i += 1; if i >= args.len() { return 2; }
+                rerank_url_arg = Some(args[i].clone());
+            }
+            "--rerank-top" => {
+                i += 1; if i >= args.len() { return 2; }
+                match args[i].parse::<usize>() {
+                    Ok(v) if v >= 2 => rerank_top = v,
+                    _ => { eprintln!("error: invalid --rerank-top (expected >= 2)"); return 2; }
+                }
+            }
+            "--rerank-weight" => {
+                i += 1; if i >= args.len() { return 2; }
+                match args[i].parse::<f64>() {
+                    Ok(v) if (0.0..=1.0).contains(&v) => rerank_weight = v,
+                    _ => { eprintln!("error: invalid --rerank-weight (expected 0.0..=1.0)"); return 2; }
                 }
             }
             "-h" | "--help" => {
@@ -3394,6 +3577,17 @@ pub fn run(args: &[String]) -> i32 {
             scored.iter().map(|(_, e)| e.clone()).collect()
         };
 
+        let rerank_cfg = if rerank_cmd_arg.is_some() || rerank_url_arg.is_some() {
+            Some(RerankConfig {
+                cmd: rerank_cmd_arg.clone(),
+                url: rerank_url_arg.clone(),
+                top_n: rerank_top,
+                weight: rerank_weight,
+            })
+        } else {
+            None
+        };
+
         let mut used_global_small_pack = false;
         if cfg.passage_packing && cfg.max_tokens > 0 && cfg.max_tokens <= 1200 {
             if let Some(ref det) = bm25_details {
@@ -3407,6 +3601,7 @@ pub fn run(args: &[String]) -> i32 {
                     cfg.max_tokens,
                     cfg.max_related,
                     hybrid_ctx.as_ref(),
+                    rerank_cfg.as_ref(),
                 ) {
                     for (k, v) in packed_map {
                         render_bodies.insert(k, v);
@@ -3684,7 +3879,7 @@ mod stage3_readside_tests {
     }
 
     fn picked(is_fact: bool, stems: HashSet<String>, verbatim: Vec<HashSet<String>>) -> PickedLine {
-        PickedLine { is_fact_card: is_fact, stems, verbatim_stems: verbatim }
+        PickedLine { is_fact_card: is_fact, is_agg: false, stems, verbatim_stems: verbatim }
     }
 
     #[test]
@@ -3714,12 +3909,12 @@ mod stage3_readside_tests {
         // verbatim span is fully contained in the episode line.
         let fact_stems = stems(&["melanie", "enjoy", "outdoor", "activ", "often", "went", "camp", "lake", "union"]);
         let fact_verbatim = vec![stems(&["went", "camp", "lake", "union"])];
-        assert!(is_duplicate_line(&fact_stems, &fact_verbatim, true, &[ep]));
+        assert!(is_duplicate_line(&fact_stems, &fact_verbatim, true, false, &[ep]));
 
         // Reverse direction: fact picked first, episode line is the candidate.
         let fact_picked = picked(true, fact_stems.clone(), fact_verbatim.clone());
         let ep_stems = stems(&["melanie", "went", "camp", "lake", "union", "last", "weekend", "with", "jon"]);
-        assert!(is_duplicate_line(&ep_stems, &[], false, &[fact_picked]));
+        assert!(is_duplicate_line(&ep_stems, &[], false, false, &[fact_picked]));
     }
 
     #[test]
@@ -3731,14 +3926,14 @@ mod stage3_readside_tests {
         );
         // 9/10 shared, same length class -> duplicate.
         let near = stems(&["jon", "rent", "kayak", "boathouse", "twenty", "dollar", "day", "weekend", "morn", "solo"]);
-        assert!(is_duplicate_line(&near, &[], false, &[base.clone()]));
+        assert!(is_duplicate_line(&near, &[], false, false, &[base.clone()]));
         // 8/10 shared -> distinct evidence, kept.
         let distinct = stems(&["jon", "rent", "kayak", "boathouse", "twenty", "dollar", "day", "weekend", "canoe", "solo"]);
-        assert!(!is_duplicate_line(&distinct, &[], false, &[base.clone()]));
+        assert!(!is_duplicate_line(&distinct, &[], false, false, &[base.clone()]));
         // Short line fully contained in a much longer picked line -> kept
         // (containment alone must not drop a distinct short evidence turn).
         let short = stems(&["jon", "rent", "kayak", "boathouse", "twenty"]);
-        assert!(!is_duplicate_line(&short, &[], false, &[base]));
+        assert!(!is_duplicate_line(&short, &[], false, false, &[base]));
     }
 
     #[test]
@@ -3750,14 +3945,14 @@ mod stage3_readside_tests {
         );
         // Cross-type containment 6/8 = 0.75 >= 0.72 -> duplicate.
         let fact_hi = stems(&["a1", "b2", "c3", "d4", "e5", "f6", "x1", "x2"]);
-        assert!(is_duplicate_line(&fact_hi, &[], true, &[ep.clone()]));
+        assert!(is_duplicate_line(&fact_hi, &[], true, false, &[ep.clone()]));
         // Cross-type containment 5/8 = 0.625 < 0.72 -> kept.
         let fact_lo = stems(&["a1", "b2", "c3", "d4", "e5", "x1", "x2", "x3"]);
-        assert!(!is_duplicate_line(&fact_lo, &[], true, &[ep.clone()]));
+        assert!(!is_duplicate_line(&fact_lo, &[], true, false, &[ep.clone()]));
         // Lines under the 4-stem gate are never dropped by the stem rules.
         let tiny = stems(&["a1", "b2", "c3"]);
         let tiny_picked = picked(false, stems(&["a1", "b2", "c3"]), vec![]);
-        assert!(!is_duplicate_line(&tiny, &[], false, &[tiny_picked]));
+        assert!(!is_duplicate_line(&tiny, &[], false, false, &[tiny_picked]));
     }
 
     fn meta(id: &str) -> EntryMeta {
@@ -3944,7 +4139,7 @@ mod stage3_readside_tests {
         // keeps the second line.
         assert!(containment_ratio(&a, &b) >= 0.90);
         let picked_a = picked(false, a, vec![]);
-        assert!(!is_duplicate_line(&b, &[], false, &[picked_a]));
+        assert!(!is_duplicate_line(&b, &[], false, false, &[picked_a]));
     }
 
     #[test]
@@ -3959,7 +4154,7 @@ mod stage3_readside_tests {
         // only the negation guard keeps both.
         assert!(containment_ratio(&aff, &neg) >= 0.90);
         let picked_aff = picked(false, aff, vec![]);
-        assert!(!is_duplicate_line(&neg, &[], false, &[picked_aff]));
+        assert!(!is_duplicate_line(&neg, &[], false, false, &[picked_aff]));
     }
 
     #[test]
@@ -3975,7 +4170,7 @@ mod stage3_readside_tests {
             "Jon: Jon noted the boathouse rental price during the spring trip (1 May 2023) \"rents kayaks for twenty dollars\"",
         );
         let fact_verbatim = vec![stem_set_of("rents kayaks for twenty dollars")];
-        assert!(is_duplicate_line(&fact_stems, &fact_verbatim, true, &[ep]));
+        assert!(is_duplicate_line(&fact_stems, &fact_verbatim, true, false, &[ep]));
     }
 }
 
