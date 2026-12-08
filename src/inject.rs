@@ -12,8 +12,8 @@ use crate::text_search::{
     assistant_turn_re, bipartite_ppr_scores, bm25_scores, dialogue_role_target, estimate_tokens,
     extract_entities, extract_temporal_signals, fuzzy_recover_tokens, jp_stop_bigrams, normalize,
     pack_focused_passages, speaker_alignment_score, split_passages, split_passages_with_spans,
-    split_query_clauses, temporal_match_boost, tokenize, trim_ultra_long_line, user_turn_re,
-    TemporalSignals,
+    split_query_clauses, temporal_match_boost, tokenize, tokenize_dedup, trim_ultra_long_line,
+    user_turn_re, TemporalSignals,
 };
 use crate::util::{sorted_md_files, SimpleDate};
 
@@ -1645,7 +1645,38 @@ fn extract_verbatim_spans(line: &str) -> Vec<String> {
 }
 
 fn stem_set_of(text: &str) -> HashSet<String> {
-    tokenize(text).into_iter().map(|t| stem_en(&t)).collect()
+    dedup_stem_set_of(text)
+}
+
+/// Dedup stem set for one line: built with `tokenize_dedup`, so digits and
+/// negations survive (the scoring tokenizer drops them, which would make
+/// "$4" vs "$8" — or a negated vs affirmative pair — look identical).
+/// Negations arrive pre-marked as `neg:<word>` from the tokenizer.
+fn dedup_stem_set_of(text: &str) -> HashSet<String> {
+    tokenize_dedup(text).into_iter().collect()
+}
+
+fn is_digit_token(t: &str) -> bool {
+    !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// True when two lines conflict on a load-bearing token, so they are
+/// distinct evidence no matter how similar the rest of the wording is:
+/// - exactly one side carries a negation (negated vs affirmative), or
+/// - both sides carry digit tokens and each has a digit the other lacks
+///   (different amounts/dates, e.g. "$4" vs "$8"). A one-sided digit
+///   difference does NOT conflict: fact lines routinely annotate a date
+///   the source turn only implies, and that pair must still dedup.
+fn critical_conflict(a: &HashSet<String>, b: &HashSet<String>) -> bool {
+    let has_neg = |s: &HashSet<String>| s.iter().any(|t| t.starts_with("neg:"));
+    if has_neg(a) != has_neg(b) {
+        return true;
+    }
+    let digits = |s: &HashSet<String>| -> HashSet<String> {
+        s.iter().filter(|t| is_digit_token(t)).cloned().collect()
+    };
+    let (da, db) = (digits(a), digits(b));
+    da.difference(&db).next().is_some() && db.difference(&da).next().is_some()
 }
 
 /// A line already chosen by the greedy packer, kept for duplicate checks.
@@ -1677,6 +1708,13 @@ fn is_duplicate_line(
     picked: &[PickedLine],
 ) -> bool {
     for p in picked {
+        // A digit/negation conflict means distinct evidence, even when the
+        // remaining wording is near-identical ("$4" vs "$8", negated vs
+        // affirmative). Stem sets here come from `tokenize_dedup`, which
+        // keeps those tokens; the scoring tokenizer drops them.
+        if critical_conflict(cand_stems, &p.stems) {
+            continue;
+        }
         for v in cand_verbatim {
             if v.len() >= 4
                 && (v.intersection(&p.stems).count() as f64) / (v.len() as f64) >= 0.90
@@ -1728,12 +1766,23 @@ fn entity_expansion_candidates(
     order_pos: &HashMap<String, usize>,
     depth_mode: &str,
     settled_factor: f64,
+    match_all_allowed: Option<&HashSet<String>>,
 ) -> Vec<(f64, EntryMeta)> {
     if scored.is_empty() {
         return Vec::new();
     }
-    let n_seeds = scored.len().min(EXPAND2_SEEDS);
-    let seed_min = scored[n_seeds - 1].0;
+    // Seeds are the top entries by first-pass score. The caller builds
+    // `scored` in pool (index) order and only sorts it after expansion, so
+    // rank a copy here — taking scored[..8] as-is would seed from whatever
+    // happens to sit at the head of the index.
+    let mut ranked: Vec<(f64, EntryMeta)> = scored.to_vec();
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| order_pos[&a.1.id].cmp(&order_pos[&b.1.id]))
+    });
+    let n_seeds = ranked.len().min(EXPAND2_SEEDS);
+    let seed_min = ranked[n_seeds - 1].0;
     if seed_min <= 0.0 {
         return Vec::new();
     }
@@ -1749,7 +1798,7 @@ fn entity_expansion_candidates(
             .join("\n")
     };
     let mut seed_entities: HashSet<String> = HashSet::new();
-    for (_, e) in &scored[..n_seeds] {
+    for (_, e) in &ranked[..n_seeds] {
         for ent in extract_entities(&entity_text(&bodies[&e.id])) {
             if ent.chars().count() >= 3 {
                 seed_entities.insert(ent);
@@ -1786,6 +1835,13 @@ fn entity_expansion_candidates(
     for e in pool {
         if scored_ids.contains(e.id.as_str()) {
             continue;
+        }
+        // `--match all` must keep its semantics with expansion on: only
+        // entries that themselves matched every term may be surfaced.
+        if let Some(allowed) = match_all_allowed {
+            if !allowed.contains(e.id.as_str()) {
+                continue;
+            }
         }
         for ent in &pool_entities[&e.id] {
             if seed_entities.contains(ent) {
@@ -1929,6 +1985,7 @@ fn pack_global_small_budget(
     let mut entry_line_cost: HashMap<String, Vec<usize>> = HashMap::new();
     let mut line_toks_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut line_toks_set: HashMap<(String, usize), HashSet<String>> = HashMap::new();
+    let mut line_dedup_stems: HashMap<(String, usize), HashSet<String>> = HashMap::new();
     let mut line_passage_prior: HashMap<(String, usize), f64> = HashMap::new();
     let mut speaker_counts: HashMap<String, usize> = HashMap::new();
     let mut speaker_order: Vec<String> = Vec::new();
@@ -1989,6 +2046,7 @@ fn pack_global_small_budget(
             let key_str = format!("{}#{}", eid, li);
             line_toks_set.insert((eid.clone(), li), toks.iter().cloned().collect());
             line_toks_map.insert(key_str, toks);
+            line_dedup_stems.insert((eid.clone(), li), dedup_stem_set_of(ln));
         }
         entry_has_hdr.insert(eid.clone(), auto_hdr);
         entry_line_cost.insert(eid.clone(), costs);
@@ -2498,7 +2556,7 @@ fn pack_global_small_budget(
             // source turn via verbatim span, or near-duplicate content) so
             // the budget never pays twice for the same evidence
             let is_fact_card = entry_is_compact.contains(eid);
-            if let Some(cand_stems) = line_toks_set.get(&(eid.clone(), *li)) {
+            if let Some(cand_stems) = line_dedup_stems.get(&(eid.clone(), *li)) {
                 let cand_verbatim: &[HashSet<String>] = line_verbatim_stems
                     .get(&(eid.clone(), *li))
                     .map(|v| v.as_slice())
@@ -2608,7 +2666,7 @@ fn pack_global_small_budget(
             set.insert(0);
         }
         set.insert(li);
-        if let Some(tset) = line_toks_set.get(&(eid.clone(), li)) {
+        if let Some(tset) = line_dedup_stems.get(&(eid.clone(), li)) {
             let verb = line_verbatim_stems
                 .get(&(eid.clone(), li))
                 .cloned()
@@ -3293,9 +3351,18 @@ pub fn run(args: &[String]) -> i32 {
                 &order_pos,
                 &cfg.depth_mode,
                 cfg.settled_factor,
+                match_all_allowed.as_ref(),
             );
             for add in adds {
                 if add.0 >= cfg.min_score {
+                    // The small-budget packer reads entry scores from
+                    // score_map, not from `scored`: without this insert an
+                    // expansion entry joins `direct` with an entry prior of
+                    // 0, so none of its lines ever become pack candidates.
+                    let slot = score_map.entry(add.1.id.clone()).or_insert(0.0);
+                    if add.0 > *slot {
+                        *slot = add.0;
+                    }
                     scored.push(add);
                 }
             }
@@ -3731,24 +3798,185 @@ mod stage3_readside_tests {
             .map(|(i, e)| (e.id.clone(), i))
             .collect();
 
-        let adds = entity_expansion_candidates(&pool, &bodies, &scored, &order_pos, "soft", 0.90);
+        let adds = entity_expansion_candidates(&pool, &bodies, &scored, &order_pos, "soft", 0.90, None);
         assert_eq!(adds.len(), 1, "adds: {:?}", adds.iter().map(|(_, e)| &e.id).collect::<Vec<_>>());
         assert_eq!(adds[0].1.id, "bridge-1");
         assert!(adds[0].0 > 0.0 && adds[0].0 <= EXPAND2_DISCOUNT * 10.0);
 
         // Deterministic: identical inputs -> identical output.
-        let adds2 = entity_expansion_candidates(&pool, &bodies, &scored, &order_pos, "soft", 0.90);
+        let adds2 = entity_expansion_candidates(&pool, &bodies, &scored, &order_pos, "soft", 0.90, None);
         assert_eq!(adds.len(), adds2.len());
         assert_eq!(adds[0].1.id, adds2[0].1.id);
         assert_eq!(adds[0].0, adds2[0].0);
 
         // Cap follows the weakest seed: with seed score 2.0 nothing exceeds 1.7.
         let scored_low = vec![(2.0, meta("seed-1"))];
-        let adds_low = entity_expansion_candidates(&pool, &bodies, &scored_low, &order_pos, "soft", 0.90);
+        let adds_low = entity_expansion_candidates(&pool, &bodies, &scored_low, &order_pos, "soft", 0.90, None);
         assert!(adds_low.iter().all(|(s, _)| *s <= EXPAND2_DISCOUNT * 2.0));
 
         // No seeds -> no expansion.
-        assert!(entity_expansion_candidates(&pool, &bodies, &[], &order_pos, "soft", 0.90).is_empty());
+        assert!(entity_expansion_candidates(&pool, &bodies, &[], &order_pos, "soft", 0.90, None).is_empty());
+    }
+
+    #[test]
+    fn expand2_seeds_are_top_scores_not_index_head() {
+        // Nine filler entries with ascending scores and one strong entry
+        // LAST in index order. Only the strong entry shares an entity with
+        // the bridge entry, so expansion finds the bridge only if seeds are
+        // chosen by first-pass score, not by position in `scored`.
+        let mut pool: Vec<EntryMeta> = Vec::new();
+        let mut bodies = HashMap::new();
+        let filler_bodies = [
+            "Marco cooked pasta with tomatoes and basil for dinner.",
+            "Priya baked bread with sesame seeds on Sunday morning.",
+            "Kenji repaired his bicycle chain before the long ride.",
+            "Sofia painted a portrait of her grandmother in oils.",
+            "Omar planted roses along the garden fence this spring.",
+            "Lena practiced piano scales for an hour after school.",
+            "Tomas brewed coffee and read the newspaper at dawn.",
+            "Ingrid knitted a wool scarf for her brother in Oslo.",
+            "Ravi fixed the leaking faucet in the kitchen sink.",
+        ];
+        let mut scored: Vec<(f64, EntryMeta)> = Vec::new();
+        for (i, b) in filler_bodies.iter().enumerate() {
+            let e = meta(&format!("filler-{}", i));
+            bodies.insert(e.id.clone(), b.to_string());
+            pool.push(e.clone());
+            scored.push(((i + 1) as f64, e));
+        }
+        let strong = meta("strong-seed");
+        bodies.insert(
+            strong.id.clone(),
+            "Melanie went camping at Lake Union last weekend.".to_string(),
+        );
+        pool.push(strong.clone());
+        scored.push((20.0, strong));
+        let bridge = meta("bridge-1");
+        bodies.insert(
+            bridge.id.clone(),
+            "Jon: The boathouse at Lake Union rents kayaks for twenty dollars.".to_string(),
+        );
+        pool.push(bridge);
+        let order_pos: HashMap<String, usize> = pool
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.clone(), i))
+            .collect();
+
+        let adds = entity_expansion_candidates(&pool, &bodies, &scored, &order_pos, "soft", 0.90, None);
+        assert_eq!(
+            adds.len(),
+            1,
+            "adds: {:?}",
+            adds.iter().map(|(_, e)| &e.id).collect::<Vec<_>>()
+        );
+        assert_eq!(adds[0].1.id, "bridge-1");
+    }
+
+    #[test]
+    fn expand2_respects_match_all_allowed_set() {
+        let seed = meta("seed-1");
+        let bridge = meta("bridge-1");
+        let mut bodies = HashMap::new();
+        bodies.insert(
+            "seed-1".to_string(),
+            "Melanie went camping at Lake Union last weekend.".to_string(),
+        );
+        bodies.insert(
+            "bridge-1".to_string(),
+            "Jon: The boathouse at Lake Union rents kayaks for twenty dollars.".to_string(),
+        );
+        let pool = vec![seed.clone(), bridge.clone()];
+        let scored = vec![(10.0, seed)];
+        let order_pos: HashMap<String, usize> = pool
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.clone(), i))
+            .collect();
+
+        // Bridge outside the match-all allowed set -> no expansion.
+        let allowed: HashSet<String> = HashSet::new();
+        let adds = entity_expansion_candidates(
+            &pool, &bodies, &scored, &order_pos, "soft", 0.90, Some(&allowed),
+        );
+        assert!(
+            adds.is_empty(),
+            "adds: {:?}",
+            adds.iter().map(|(_, e)| &e.id).collect::<Vec<_>>()
+        );
+
+        // Bridge allowed -> expansion surfaces it.
+        let allowed2: HashSet<String> = ["bridge-1".to_string()].into_iter().collect();
+        let adds2 = entity_expansion_candidates(
+            &pool, &bodies, &scored, &order_pos, "soft", 0.90, Some(&allowed2),
+        );
+        assert_eq!(adds2.len(), 1);
+        assert_eq!(adds2[0].1.id, "bridge-1");
+    }
+
+    #[test]
+    fn tokenize_dedup_preserves_digits_and_negations() {
+        let dedup = dedup_stem_set_of("The ticket cost 4 dollars, not 8 dollars");
+        assert!(dedup.contains("4"), "dedup stems: {dedup:?}");
+        assert!(dedup.contains("8"), "dedup stems: {dedup:?}");
+        assert!(dedup.contains("neg:not"), "dedup stems: {dedup:?}");
+        // The scoring tokenizer drops all three — the reason dedup needs
+        // its own stem sets.
+        let scoring: HashSet<String> = tokenize("The ticket cost 4 dollars, not 8 dollars")
+            .into_iter()
+            .map(|t| stem_en(&t))
+            .collect();
+        assert!(!scoring.contains("4"));
+        assert!(!scoring.contains("8"));
+        assert!(!scoring.contains("not"));
+    }
+
+    #[test]
+    fn dedup_digit_conflict_keeps_both_amounts() {
+        let a = dedup_stem_set_of(
+            "Jon: The museum ticket cost 4 dollars for the whole group on Saturday morning",
+        );
+        let b = dedup_stem_set_of(
+            "Jon: The museum ticket cost 8 dollars for the whole group on Saturday morning",
+        );
+        // Sanity: on stems alone this pair is a textbook near-duplicate
+        // (containment >= 0.90 at equal length) — only the digit guard
+        // keeps the second line.
+        assert!(containment_ratio(&a, &b) >= 0.90);
+        let picked_a = picked(false, a, vec![]);
+        assert!(!is_duplicate_line(&b, &[], false, &[picked_a]));
+    }
+
+    #[test]
+    fn dedup_negation_conflict_keeps_both() {
+        let aff = dedup_stem_set_of(
+            "Melanie said she did enjoy the camping trip with the whole group",
+        );
+        let neg = dedup_stem_set_of(
+            "Melanie said she did not enjoy the camping trip with the whole group",
+        );
+        // The affirmative stems are fully contained in the negated ones;
+        // only the negation guard keeps both.
+        assert!(containment_ratio(&aff, &neg) >= 0.90);
+        let picked_aff = picked(false, aff, vec![]);
+        assert!(!is_duplicate_line(&neg, &[], false, &[picked_aff]));
+    }
+
+    #[test]
+    fn dedup_one_sided_date_annotation_still_links_fact_to_source() {
+        // Fact lines routinely annotate a date the source turn only
+        // implies; that one-sided digit difference must not block dedup.
+        let ep = picked(
+            false,
+            dedup_stem_set_of("Jon: The boathouse rents kayaks for twenty dollars a day"),
+            vec![],
+        );
+        let fact_stems = dedup_stem_set_of(
+            "Jon: Jon noted the boathouse rental price during the spring trip (1 May 2023) \"rents kayaks for twenty dollars\"",
+        );
+        let fact_verbatim = vec![stem_set_of("rents kayaks for twenty dollars")];
+        assert!(is_duplicate_line(&fact_stems, &fact_verbatim, true, &[ep]));
     }
 }
+
 
