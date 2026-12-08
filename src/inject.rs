@@ -722,6 +722,49 @@ pub fn score_by_query_bm25_detailed(
     (scores, temporal_signals, details)
 }
 
+/// Opt-in Chrono-adapted packing switches for the small-budget packer.
+/// All default to off; with every switch off the packer is byte-identical
+/// to the pre-existing behavior.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChronoPackOpts {
+    /// Discount a candidate line's marginal value by the tokens already
+    /// packed from the same entry (one entry == one session in the bench
+    /// grammar), so a single session cannot saturate the budget.
+    pub session_saturation: bool,
+    /// Score stems with a dual-timescale surprisal: the average of the
+    /// line-level IDF (fine timescale) and the entry/session-level IDF
+    /// (coarse timescale), instead of the line-level IDF alone.
+    pub dual_surprisal: bool,
+}
+
+/// Saturating discount for tokens already spent on one session:
+/// `scale / (scale + used)` with `scale = budget / 4` (provisional: at a
+/// quarter of the budget spent on one session, further lines from it are
+/// worth half). Equals exactly 1.0 when nothing has been spent yet.
+pub fn session_saturation_factor(used_tokens: usize, budget: usize) -> f64 {
+    if used_tokens == 0 || budget == 0 {
+        return 1.0;
+    }
+    let scale = (budget / 4).max(1) as f64;
+    scale / (scale + used_tokens as f64)
+}
+
+/// Dual-timescale surprisal for one stem: average of the fine (line) and
+/// coarse (session/entry) IDF, each in the codebase's standard smoothed
+/// form `ln((N - df + 0.5) / (df + 0.5) + 1)`.
+pub fn dual_timescale_idf(
+    line_df: usize,
+    n_lines: usize,
+    session_df: usize,
+    n_sessions: usize,
+) -> f64 {
+    let idf = |df: usize, n: usize| -> f64 {
+        let (d, n) = (df as f64, n.max(1) as f64);
+        ((n - d + 0.5) / (d + 0.5) + 1.0).ln()
+    };
+    0.5 * (idf(line_df, n_lines) + idf(session_df, n_sessions))
+}
+
 fn submodular_rerank(
     scored_pairs: &[(f64, EntryMeta)],
     details: &Bm25Details,
@@ -2013,6 +2056,7 @@ fn pack_global_small_budget(
     max_related: usize,
     hybrid: Option<&HybridContext>,
     rerank: Option<&RerankConfig>,
+    chrono_opts: ChronoPackOpts,
 ) -> Option<(Vec<EntryMeta>, HashMap<String, String>)> {
     if direct.is_empty() || budget == 0 || det.effective_q_set.is_empty() {
         return None;
@@ -2183,10 +2227,38 @@ fn pack_global_small_budget(
             *all_line_df.entry(t.clone()).or_insert(0) += 1;
         }
     }
-    let stem_idf: HashMap<String, f64> = all_line_df
+    let mut stem_idf: HashMap<String, f64> = all_line_df
         .iter()
         .map(|(t, &d)| (t.clone(), ((n_lines - (d as f64) + 0.5) / ((d as f64) + 0.5) + 1.0).ln()))
         .collect();
+    // Opt-in dual-timescale surprisal: average the line-level IDF with the
+    // entry(session)-level IDF so a stem spread thinly over many sessions
+    // counts as less surprising than the same line count in one session.
+    let mut session_df: HashMap<String, usize> = HashMap::new();
+    let mut dual_n_sessions = 0usize;
+    if chrono_opts.dual_surprisal {
+        let mut per_entry: HashMap<String, HashSet<&String>> = HashMap::new();
+        for ((eid, _), tset) in &line_toks_set {
+            let acc = per_entry.entry(eid.clone()).or_default();
+            for t in tset {
+                acc.insert(t);
+            }
+        }
+        for stems in per_entry.values() {
+            for t in stems {
+                *session_df.entry((*t).clone()).or_insert(0) += 1;
+            }
+        }
+        dual_n_sessions = per_entry.len().max(1);
+        for (t, v) in stem_idf.iter_mut() {
+            *v = dual_timescale_idf(
+                *all_line_df.get(t).unwrap_or(&0),
+                line_toks_map.len(),
+                *session_df.get(t).unwrap_or(&0),
+                dual_n_sessions,
+            );
+        }
+    }
     // Edit-distance-1 typo fallback for zero-hit ASCII query stems (e.g. "educaton" -> "educat")
     let zero_hit_stems: Vec<String> = q_stem_weights
         .iter()
@@ -2209,8 +2281,19 @@ fn pack_global_small_budget(
     let q_idf: HashMap<String, f64> = q_stem_weights
         .keys()
         .map(|qt| {
-            let d = *all_line_df.get(qt.as_str()).unwrap_or(&0) as f64;
-            (qt.clone(), ((n_lines - d + 0.5) / (d + 0.5) + 1.0).ln())
+            let d = *all_line_df.get(qt.as_str()).unwrap_or(&0);
+            let v = if chrono_opts.dual_surprisal {
+                dual_timescale_idf(
+                    d,
+                    line_toks_map.len(),
+                    *session_df.get(qt.as_str()).unwrap_or(&0),
+                    dual_n_sessions,
+                )
+            } else {
+                let d = d as f64;
+                ((n_lines - d + 0.5) / (d + 0.5) + 1.0).ln()
+            };
+            (qt.clone(), v)
         })
         .collect();
 
@@ -2677,6 +2760,7 @@ fn pack_global_small_budget(
 
     // Greedy global knapsack with tiered Shannon/IDF compression, submodular/plural coverage, and strict budget
     let mut picked_by_entry: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
+    let mut picked_tok_by_entry: HashMap<String, usize> = HashMap::new();
     let mut picked_tier: HashMap<(String, usize), u8> = HashMap::new();
     let mut rem_w: HashMap<String, f64> = q_stem_weights.clone();
     let legend_cost = if use_shannon_pyramid && !speaker_legend.is_empty() {
@@ -2776,7 +2860,14 @@ fn pack_global_small_budget(
                 }
             }
             let div_bonus = if is_plural_q && new_entry { 0.55 } else { 0.0 };
-            let val = (*base_sc + 0.50 * uncov + c_bonus + div_bonus) / (cost.max(8) as f64).powf(0.20);
+            let mut val = (*base_sc + 0.50 * uncov + c_bonus + div_bonus) / (cost.max(8) as f64).powf(0.20);
+            if chrono_opts.session_saturation {
+                // Adapted session-saturation: lines from a session that has
+                // already consumed a large share of the budget are worth
+                // progressively less, so remaining budget diversifies.
+                let spent = picked_tok_by_entry.get(eid.as_str()).copied().unwrap_or(0);
+                val *= session_saturation_factor(spent, budget);
+            }
             if val > best_val {
                 best_val = val;
                 best_i = Some(idx);
@@ -2837,6 +2928,9 @@ fn pack_global_small_budget(
             }
         }
         picked_tier.insert((eid.clone(), li), tier);
+        if chrono_opts.session_saturation {
+            *picked_tok_by_entry.entry(eid.clone()).or_insert(0) += cost;
+        }
         used += cost;
         total_picked += 1;
 
@@ -3177,6 +3271,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut fatrag_max: usize = 3;
     let mut hybrid_enabled = false;
     let mut expand2_enabled = false;
+    let mut chrono_opts = ChronoPackOpts::default();
     let mut query_vec_arg: Option<String> = None;
     let mut embed_cmd_arg: Option<String> = None;
     let mut hybrid_weight: f64 = 0.60;
@@ -3268,6 +3363,8 @@ pub fn run(args: &[String]) -> i32 {
             }
             "--hybrid" => hybrid_enabled = true,
             "--expand2" => expand2_enabled = true,
+            "--session-saturation" => chrono_opts.session_saturation = true,
+            "--dual-surprisal" => chrono_opts.dual_surprisal = true,
             "--query-vec" => {
                 i += 1; if i >= args.len() { return 2; }
                 query_vec_arg = Some(args[i].clone());
@@ -3602,6 +3699,7 @@ pub fn run(args: &[String]) -> i32 {
                     cfg.max_related,
                     hybrid_ctx.as_ref(),
                     rerank_cfg.as_ref(),
+                    chrono_opts,
                 ) {
                     for (k, v) in packed_map {
                         render_bodies.insert(k, v);
@@ -3819,6 +3917,31 @@ pub fn run(args: &[String]) -> i32 {
 mod shannon_compression_tests {
     use super::*;
 
+    #[test]
+    fn session_saturation_factor_is_one_at_zero_and_saturates() {
+        assert_eq!(session_saturation_factor(0, 500), 1.0);
+        // scale = budget/4 = 125: at 125 spent the factor is exactly 1/2.
+        assert!((session_saturation_factor(125, 500) - 0.5).abs() < 1e-9);
+        assert!(session_saturation_factor(500, 500) < session_saturation_factor(125, 500));
+        assert!(session_saturation_factor(500, 500) > 0.0);
+        assert_eq!(session_saturation_factor(10, 0), 1.0);
+    }
+
+    #[test]
+    fn dual_timescale_idf_averages_line_and_session_scales() {
+        // A stem in every line of one session: line IDF low, session IDF high
+        // -> dual sits strictly between the two single-scale values.
+        let dual = dual_timescale_idf(10, 10, 1, 10);
+        let line_only = dual_timescale_idf(10, 10, 10, 10);
+        let sess_only = dual_timescale_idf(1, 10, 1, 10);
+        assert!(dual > line_only && dual < sess_only);
+        // Identical DF profile at both scales -> dual equals the single value.
+        let same = dual_timescale_idf(3, 20, 3, 20);
+        let single = (((20.0f64 - 3.0 + 0.5) / (3.0 + 0.5)) + 1.0).ln();
+        assert!((same - single).abs() < 1e-9);
+    }
+
+    #[test]
     #[test]
     fn compact_session_header_handles_fullwidth_digits_without_panic() {
         assert_eq!(compact_session_header("[Session 1: 8 May, 2023]"), "[5/8/23]");
