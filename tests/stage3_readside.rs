@@ -576,3 +576,111 @@ fn expand2_respects_match_all_end_to_end() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn rerank_cmd_promotes_matching_line_and_respects_budget() {
+    let repo = tmp_repo("rerank_cmd");
+    let mut lines = vec!["[Session 1: 8 May, 2023]".to_string()];
+    for i in 1..=30 {
+        lines.push(format!(
+            "Melanie: We visited the local community center for workshop session {i} on Saturday morning."
+        ));
+    }
+    lines.push(
+        "Melanie: We visited the local community center and made a ceramic turtle cup in clay class."
+            .to_string(),
+    );
+    write_entry(
+        &repo,
+        "facts-s01.md",
+        &fm("facts-s01", "fact", "2023-05-08", 4, "[]"),
+        &lines.join("\n"),
+    );
+    run(&repo, &["index"]);
+
+    let rerank_stub = "python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps([9.0 if \"turtle cup\" in p else -5.0 for p in d[\"passages\"]]))'";
+    let out = inject(
+        &repo,
+        &[
+            "--profile",
+            "agent",
+            "--max-tokens",
+            "180",
+            "--rerank-cmd",
+            rerank_stub,
+            "--rerank-top",
+            "40",
+            "--rerank-weight",
+            "0.9",
+        ],
+        "What did Melanie make at the community center?",
+    );
+    assert!(
+        out.contains("turtle cup"),
+        "rerank-cmd must promote the boosted needle line into the 180-token budget:\n{out}"
+    );
+    assert!(estimate_tokens(&out) <= 180);
+
+    // Graceful fallback when reranker exits non-zero
+    let fallback = inject(
+        &repo,
+        &[
+            "--profile",
+            "agent",
+            "--max-tokens",
+            "180",
+            "--rerank-cmd",
+            "exit 1",
+        ],
+        "What did Melanie make at the community center?",
+    );
+    assert!(!fallback.trim().is_empty(), "failing rerank-cmd must fall back gracefully");
+    assert!(estimate_tokens(&fallback) <= 180);
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn dedup_agg_card_and_fact_card_never_pay_twice() {
+    let repo = tmp_repo("agg_dedup");
+    write_entry(
+        &repo,
+        "facts-s01.md",
+        &fm("facts-s01", "fact", "2023-05-08", 4, "[]"),
+        "[Session 1: 8 May, 2023]\n\
+         Melanie: Melanie loves pottery class every weekend for creative therapy and making bowls.\n\
+         Melanie: Melanie went hiking in the pine mountains with her three children.\n\
+         Melanie: Melanie painted a bright watercolor sunset inspired by the ocean.\n\
+         Melanie: Melanie visited the natural history museum dinosaur exhibit with her kids.\n\
+         Melanie: Melanie ran a charity marathon race on Sunday morning.",
+    );
+    write_entry(
+        &repo,
+        "agg-melanie-activities.md",
+        &fm("agg-melanie-activities", "fact", "2023-05-08", 5, "[facts-s01]"),
+        "[Melanie — activities timeline]\n\
+         [2023-05-08] Melanie loves pottery class every weekend for creative therapy and making bowls.\n\
+         [2023-05-08] Melanie enjoys gardening tomatoes and basil in the backyard every spring.\n\
+         [2023-05-08] Melanie swims laps at the neighborhood pool before breakfast.\n\
+         [2023-05-08] Melanie bakes sourdough bread on Sunday afternoons.\n\
+         [2023-05-08] Melanie plays violin in a local chamber ensemble.",
+    );
+    run(&repo, &["index"]);
+
+    let out = inject(
+        &repo,
+        &["--profile", "agent", "--max-tokens", "120"],
+        "What pottery activities does Melanie do?",
+    );
+    let pottery_hits = out
+        .lines()
+        .filter(|l| l.to_lowercase().contains("pottery class"))
+        .count();
+    assert_eq!(
+        pottery_hits, 1,
+        "agg-* and facts-s01 must not pack the same pottery fact twice:\n{out}"
+    );
+    assert!(estimate_tokens(&out) <= 120);
+
+    let _ = fs::remove_dir_all(&repo);
+}

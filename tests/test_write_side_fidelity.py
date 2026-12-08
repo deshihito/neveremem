@@ -207,3 +207,59 @@ def test_write_neveremem_repos_preserves_episodes_when_inplace(tmp_path):
     assert not stale_fact.exists(), "In-place hybrid write must remove stale facts-s*.md files"
     assert (ep_dir / "conv_0" / "entries" / "facts-s01.md").exists()
 
+
+def test_materialize_entity_facet_cards_and_inplace_cleanup(tmp_path):
+    conv = {
+        "sample_id": "conv-facets",
+        "conversation": {
+            "speaker_a": "Melanie",
+            "speaker_b": "Caroline",
+            "session_1_date_time": "10:00 am on 8 May, 2023",
+            "session_1": [
+                {"dia_id": "D1:1", "speaker": "Melanie", "text": "I joined a pottery class yesterday and made a blue bowl."},
+                {"dia_id": "D1:2", "speaker": "Melanie", "text": "I also went hiking and camping with my kids in the forest."},
+            ],
+            "session_2_date_time": "2:00 pm on 20 May, 2023",
+            "session_2": [
+                {"dia_id": "D2:1", "speaker": "Melanie", "text": "I painted a sunset canvas at the art studio today."},
+            ],
+        },
+        "observation": {},
+    }
+    facts = {"conv-facets": eaf.extract_conversation_facts(conv, 0)}
+    out_dir = tmp_path / "hybrid"
+    stale_agg = out_dir / "conv_0" / "entries" / "agg-stale-activities.md"
+    stale_agg.parent.mkdir(parents=True, exist_ok=True)
+    stale_agg.write_text("---\nid: agg-stale-activities\ntype: fact\n---\n\nStale.\n", encoding="utf-8")
+
+    eaf.write_neveremem_repos(
+        [conv],
+        facts,
+        out_atomic_dir=None,
+        out_hybrid_dir=out_dir,
+        episodes_base_dir=out_dir,
+        neveremem_bin=None,
+        materialize_facets=True,
+    )
+    assert not stale_agg.exists(), "In-place write must clean up stale agg-*.md cards"
+    agg_card = out_dir / "conv_0" / "entries" / "agg-melanie-activities.md"
+    assert agg_card.exists(), "Expected materialized agg-melanie-activities.md card"
+    body = agg_card.read_text(encoding="utf-8")
+    assert "[Melanie — activities timeline]" in body
+    assert "related: [facts-s01, facts-s02]" in body
+    assert "pottery" in body.lower() and "painted" in body.lower()
+
+    # Opt-out flag writes no agg-*.md cards
+    no_facet_dir = tmp_path / "no_facets"
+    eaf.write_neveremem_repos(
+        [conv],
+        facts,
+        out_atomic_dir=no_facet_dir,
+        out_hybrid_dir=None,
+        episodes_base_dir=None,
+        neveremem_bin=None,
+        materialize_facets=False,
+    )
+    assert list((no_facet_dir / "conv_0" / "entries").glob("agg-*.md")) == []
+
+
