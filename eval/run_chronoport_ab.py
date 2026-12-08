@@ -180,15 +180,21 @@ def main() -> int:
     variants = sorted({DISTILL_VARIANT[a] for a in arms})
     repos: dict[tuple[int, str], Path] = {}
     t0 = time.time()
-    for u in units:
-        for var in variants:
-            root = workdir / "repos" / var / f"conv_{u['ci']}"
-            marker = root / ".built"
-            if not marker.exists():
-                dargs = (ARMS["temporal"]["distill"] if var == "dates" else [])
-                build_repo(args.bin, root, u["sessions"], u["subject"], dargs)
-                marker.write_text("ok", encoding="utf-8")
-            repos[(u["ci"], var)] = root
+
+    def _build_one(job):
+        u, var = job
+        root = workdir / "repos" / var / f"conv_{u['ci']}"
+        marker = root / ".built"
+        if not marker.exists():
+            dargs = (ARMS["temporal"]["distill"] if var == "dates" else [])
+            build_repo(args.bin, root, u["sessions"], u["subject"], dargs)
+            marker.write_text("ok", encoding="utf-8")
+        return (u["ci"], var), root
+
+    jobs = [(u, var) for u in units for var in variants]
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for key, root in pool.map(_build_one, jobs):
+            repos[key] = root
     print(f"repos built in {time.time()-t0:.0f}s", flush=True)
 
     tasks = []
