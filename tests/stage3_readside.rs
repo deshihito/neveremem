@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use neveremem::text_search::estimate_tokens;
+use neveremem::text_search::o200k_tokens;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_neveremem")
@@ -128,8 +128,8 @@ fn expand2_adds_bridge_entry_only() {
 
     // Budget is respected exactly in both arms, and expansion is
     // deterministic across runs.
-    assert!(estimate_tokens(&baseline) <= 500);
-    assert!(estimate_tokens(&expanded) <= 500);
+    assert!(o200k_tokens(&baseline) <= 500);
+    assert!(o200k_tokens(&expanded) <= 500);
     let expanded2 = inject(&repo, &exp_args, "Melanie camping last weekend");
     assert_eq!(expanded, expanded2);
 
@@ -231,7 +231,7 @@ fn dedup_never_pays_twice_for_same_source_turn() {
         occurrences, 1,
         "the same source turn must be paid for exactly once:\n{out}"
     );
-    assert!(estimate_tokens(&out) <= 500);
+    assert!(o200k_tokens(&out) <= 500);
 
     let _ = fs::remove_dir_all(&repo);
 }
@@ -327,7 +327,7 @@ fn dedup_keeps_both_amounts_end_to_end() {
         out.contains("cost 8 dollars"),
         "the $8 line must also be packed (not deduped away):\n{out}"
     );
-    assert!(estimate_tokens(&out) <= 500);
+    assert!(o200k_tokens(&out) <= 500);
 
     let _ = fs::remove_dir_all(&repo);
 }
@@ -422,7 +422,7 @@ fn dedup_keeps_negated_and_affirmative_end_to_end() {
         out.contains("did not enjoy the camping trip"),
         "the negated line must also be packed (not deduped away):\n{out}"
     );
-    assert!(estimate_tokens(&out) <= 500);
+    assert!(o200k_tokens(&out) <= 500);
 
     let _ = fs::remove_dir_all(&repo);
 }
@@ -521,8 +521,8 @@ fn expand2_bridge_reaches_small_budget_packer() {
         expanded.contains("boathouse"),
         "expand2 must surface the bridge entry through the small-budget packer:\n{expanded}"
     );
-    assert!(estimate_tokens(&baseline) <= 500);
-    assert!(estimate_tokens(&expanded) <= 500);
+    assert!(o200k_tokens(&baseline) <= 500);
+    assert!(o200k_tokens(&expanded) <= 500);
 
     let _ = fs::remove_dir_all(&repo);
 }
@@ -619,7 +619,7 @@ fn rerank_cmd_promotes_matching_line_and_respects_budget() {
         out.contains("turtle cup"),
         "rerank-cmd must promote the boosted needle line into the 180-token budget:\n{out}"
     );
-    assert!(estimate_tokens(&out) <= 180);
+    assert!(o200k_tokens(&out) <= 180);
 
     // Graceful fallback when reranker exits non-zero
     let fallback = inject(
@@ -635,7 +635,7 @@ fn rerank_cmd_promotes_matching_line_and_respects_budget() {
         "What did Melanie make at the community center?",
     );
     assert!(!fallback.trim().is_empty(), "failing rerank-cmd must fall back gracefully");
-    assert!(estimate_tokens(&fallback) <= 180);
+    assert!(o200k_tokens(&fallback) <= 180);
 
     let _ = fs::remove_dir_all(&repo);
 }
@@ -680,7 +680,7 @@ fn dedup_agg_card_and_fact_card_never_pay_twice() {
         pottery_hits, 1,
         "agg-* and facts-s01 must not pack the same pottery fact twice:\n{out}"
     );
-    assert!(estimate_tokens(&out) <= 120);
+    assert!(o200k_tokens(&out) <= 120);
 
     let _ = fs::remove_dir_all(&repo);
 }
