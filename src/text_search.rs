@@ -1214,3 +1214,18 @@ pub fn estimate_tokens(text: &str) -> usize {
     let other = total - cjk;
     (cjk + (other + 3) / 4).max(1)
 }
+
+/// Exact o200k_base token count (the tokenizer the 500-token benches are
+/// measured with). Used ONLY for budget accounting in the inject packing
+/// paths: the heuristic `estimate_tokens` overestimates typical packed
+/// bodies by ~13-16% (AvgTok underfill) while underestimating a
+/// digit/date-heavy tail by up to ~+20% (MaxTok overshoot), and no scalar
+/// correction fixes both ends (Round 2 characterization,
+/// neveremem-bench-local/ROUND2-PROGRESS.md). All non-budget semantics
+/// (thresholds, scoring, caps) keep using `estimate_tokens`.
+pub fn o200k_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    tiktoken_rs::o200k_base_singleton().encode_ordinary(text).len()
+}

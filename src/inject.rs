@@ -11,6 +11,7 @@ use crate::frontmatter::{fm_get_list, fm_get_str, parse_entry, FmValue, Frontmat
 use crate::text_search::{
     assistant_turn_re, bipartite_ppr_scores, bm25_scores, dialogue_role_target, estimate_tokens,
     extract_entities, extract_temporal_signals, fuzzy_recover_tokens, jp_stop_bigrams, normalize,
+    o200k_tokens,
     pack_focused_passages, speaker_alignment_score, split_passages, split_passages_with_spans,
     split_query_clauses, temporal_match_boost, tokenize, tokenize_dedup, trim_ultra_long_line,
     user_turn_re, TemporalSignals,
@@ -942,7 +943,7 @@ fn apply_budget_and_cap(
         if !seen_bodies.insert(body_lines_fingerprint(&bodies[&e.id])) {
             continue;
         }
-        let tok = estimate_tokens(&bodies[&e.id]);
+        let tok = o200k_tokens(&bodies[&e.id]);
         if !selected.is_empty() && used + tok > max_tokens {
             continue;
         }
@@ -1434,6 +1435,9 @@ fn truncate_to_token_budget(text: &str, max_tokens: usize) -> String {
         return text.to_string();
     }
     // Binary search exact UTF-8 char boundary using estimate_tokens (handles ASCII and CJK accurately)
+    // NOTE: this single-body safety clip intentionally keeps the legacy
+    // estimator's semantics; exact o200k accounting applies to the packing
+    // paths (pack_global_small_budget / apply_budget_and_cap), not here.
     let char_offsets: Vec<usize> = text.char_indices().map(|(bi, _)| bi).collect();
     let mut lo = 0usize;
     let mut hi = char_offsets.len();
@@ -2041,6 +2045,11 @@ fn pack_global_small_budget(
             break;
         }
     }
+    // NOTE: total_raw_toks / avg_line_toks drive heuristic triggers (pyramid
+    // on/off, early return) whose thresholds were tuned in estimate_tokens
+    // units — keep them on the old estimator. Only budget *admission*
+    // accounting (line costs, header/legend costs, rendered totals) uses
+    // the exact o200k count.
     let total_raw_toks: usize = cand_entries.iter().map(|e| estimate_tokens(&bodies[&e.id])).sum();
     let total_nonempty_lines: usize = cand_entries
         .iter()
@@ -2103,10 +2112,13 @@ fn pack_global_small_budget(
         let auto_hdr = has_hdr && is_temporal_q;
         let costs: Vec<usize> = lines
             .iter()
-            .map(|l| estimate_tokens(l).min(per_line_cap))
+            .map(|l| o200k_tokens(l).min(per_line_cap))
             .collect();
-        let entry_avg_tok = if !costs.is_empty() {
-            (costs.iter().sum::<usize>() as f64) / (costs.len() as f64)
+        // Compact-entry classification is a semantic threshold tuned in
+        // estimate_tokens units (<= 22); keep it on the old estimator even
+        // though `costs` (budget accounting) is o200k.
+        let entry_avg_tok = if !lines.is_empty() {
+            (lines.iter().map(|l| estimate_tokens(l)).sum::<usize>() as f64) / (lines.len() as f64)
         } else {
             999.0
         };
@@ -2675,18 +2687,35 @@ fn pack_global_small_budget(
         }
     }
 
+    // Precompute exact o200k costs of tier texts once (the greedy loop below
+    // re-reads them every iteration; re-encoding there would be wasteful).
+    let mut tier_cost: HashMap<(String, usize), (usize, usize, usize)> = HashMap::new();
+    if use_shannon_pyramid {
+        for (k, t1) in &tier1_map {
+            let t2 = &tier2_map[k];
+            let t3 = &tier3_map[k];
+            tier_cost.insert(
+                k.clone(),
+                (o200k_tokens(t1), o200k_tokens(t2), o200k_tokens(t3)),
+            );
+        }
+    }
+
     // Greedy global knapsack with tiered Shannon/IDF compression, submodular/plural coverage, and strict budget
     let mut picked_by_entry: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
     let mut picked_tier: HashMap<(String, usize), u8> = HashMap::new();
     let mut rem_w: HashMap<String, f64> = q_stem_weights.clone();
     let legend_cost = if use_shannon_pyramid && !speaker_legend.is_empty() {
-        estimate_tokens(&speaker_legend) + 1
+        o200k_tokens(&speaker_legend) + 1
     } else {
         0
     };
     let mut used = legend_cost;
     let mut total_picked = 0usize;
     let mut picked_lines: Vec<PickedLine> = Vec::new();
+    // Snapshot of final (post-rerank) line scores for value-aware trimming
+    // in the reconstruction pass below.
+    let score_of: HashMap<(String, usize), f64> = cand_lines.iter().cloned().collect();
     let mut pool = cand_lines;
     let decay = if is_plural_q { 0.82 } else { 0.25 };
 
@@ -2727,11 +2756,11 @@ fn pack_global_small_budget(
                 continue;
             }
             let line_cost = match tier {
-                2 => estimate_tokens(&tier2_map[&(eid.clone(), *li)]),
-                3 => estimate_tokens(&tier3_map[&(eid.clone(), *li)]),
+                2 => tier_cost[&(eid.clone(), *li)].1,
+                3 => tier_cost[&(eid.clone(), *li)].2,
                 _ => {
                     if use_shannon_pyramid {
-                        estimate_tokens(&tier1_map[&(eid.clone(), *li)])
+                        tier_cost[&(eid.clone(), *li)].0
                     } else {
                         entry_line_cost[eid][*li]
                     }
@@ -2748,7 +2777,7 @@ fn pack_global_small_budget(
                     } else {
                         entry_lines[eid][0].clone()
                     };
-                    cost += estimate_tokens(&hdr_str) + 1;
+                    cost += o200k_tokens(&hdr_str) + 1;
                 }
             } else if let Some(pset) = picked_by_entry.get(eid) {
                 let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
@@ -2756,6 +2785,7 @@ fn pack_global_small_budget(
                     cost += 2;
                 }
             }
+            cost += 1; // rendered-output line separator (newline / "..." join)
             if !picked_by_entry.is_empty() && used + cost > budget {
                 continue;
             }
@@ -2788,11 +2818,11 @@ fn pack_global_small_budget(
         let has_hdr = entry_has_hdr[&eid];
         let new_entry = !picked_by_entry.contains_key(&eid);
         let line_cost = match tier {
-            2 => estimate_tokens(&tier2_map[&(eid.clone(), li)]),
-            3 => estimate_tokens(&tier3_map[&(eid.clone(), li)]),
+            2 => tier_cost[&(eid.clone(), li)].1,
+            3 => tier_cost[&(eid.clone(), li)].2,
             _ => {
                 if use_shannon_pyramid {
-                    estimate_tokens(&tier1_map[&(eid.clone(), li)])
+                    tier_cost[&(eid.clone(), li)].0
                 } else {
                     entry_line_cost[&eid][li]
                 }
@@ -2809,7 +2839,7 @@ fn pack_global_small_budget(
                 } else {
                     entry_lines[&eid][0].clone()
                 };
-                cost += estimate_tokens(&hdr_str) + 1;
+                cost += o200k_tokens(&hdr_str) + 1;
             }
         } else if let Some(pset) = picked_by_entry.get(&eid) {
             let adj = pset.contains(&li.saturating_sub(1)) || pset.contains(&(li + 1));
@@ -2817,6 +2847,7 @@ fn pack_global_small_budget(
                 cost += 2;
             }
         }
+        cost += 1; // rendered-output line separator (see candidate evaluation)
         let set = picked_by_entry.entry(eid.clone()).or_default();
         if new_entry && has_hdr {
             set.insert(0);
@@ -2938,11 +2969,33 @@ fn pack_global_small_budget(
         };
         let sep_cost = if selected_entries.is_empty() { 0 } else { 1 };
         let mut rendered = render_lines(&sorted_li);
-        let mut tok_cost = estimate_tokens(&rendered) + sep_cost;
+        let mut tok_cost = o200k_tokens(&rendered) + sep_cost;
         while sorted_li.len() > 1 && actual_used + tok_cost > budget {
-            sorted_li.pop();
+            // Drop the lowest-value picked line (final score per token),
+            // never the entry header. Index-order popping used to sacrifice
+            // exactly the late-index evidence lines (e.g. a rerank-promoted
+            // needle on the last line) whenever greedy accounting and the
+            // rendered total diverged by join overhead.
+            let drop_pos = sorted_li
+                .iter()
+                .enumerate()
+                .filter(|(_, &li)| !(has_hdr && li == 0))
+                .min_by(|(_, &a), (_, &b)| {
+                    let va = score_of.get(&(e.id.clone(), a)).copied().unwrap_or(0.0)
+                        / (entry_line_cost[&e.id][a].max(1) as f64).powf(0.20);
+                    let vb = score_of.get(&(e.id.clone(), b)).copied().unwrap_or(0.0)
+                        / (entry_line_cost[&e.id][b].max(1) as f64).powf(0.20);
+                    va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(pos, _)| pos);
+            match drop_pos {
+                Some(pos) => {
+                    sorted_li.remove(pos);
+                }
+                None => break,
+            }
             rendered = render_lines(&sorted_li);
-            tok_cost = estimate_tokens(&rendered) + sep_cost;
+            tok_cost = o200k_tokens(&rendered) + sep_cost;
         }
         if !selected_entries.is_empty() && actual_used + tok_cost > budget {
             continue;
@@ -3617,14 +3670,14 @@ pub fn run(args: &[String]) -> i32 {
                             .iter()
                             .enumerate()
                             .map(|(i, e)| {
-                                estimate_tokens(&render_bodies[&e.id]) + if i > 0 { 1 } else { 0 }
+                                o200k_tokens(&render_bodies[&e.id]) + if i > 0 { 1 } else { 0 }
                             })
                             .sum();
                         for nb in neighbors {
                             if related.len() >= cfg.max_related {
                                 break;
                             }
-                            let nb_toks = estimate_tokens(&render_bodies[&nb.id]) + 1;
+                            let nb_toks = o200k_tokens(&render_bodies[&nb.id]) + 1;
                             if used_toks + nb_toks <= cfg.max_tokens {
                                 used_toks += nb_toks;
                                 related.push(nb);

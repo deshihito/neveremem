@@ -16,3 +16,4 @@ path = "src/main.rs"
 regex = "1"
 serde_json = { version = "1.0", features = ["preserve_order"] }
 unicode-normalization = "0.1"
+tiktoken-rs = "0.7"
