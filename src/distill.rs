@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::build_index;
 use crate::frontmatter::{dump_entry, fm_get_list, fm_get_str, fm_is_true, parse_entry, FmValue};
 use crate::text_search::{extract_entities, tokenize};
-use crate::util::sorted_md_files;
+use crate::util::{sorted_md_files, SimpleDate};
 
 fn stem_en(w: &str) -> String {
     if !w.is_ascii() || w.len() <= 3 {
@@ -95,6 +95,161 @@ pub fn extract_iso_event_date(header_line: &str) -> Option<String> {
     }
 
     None
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in temporal grounding (`distill --resolve-dates`).
+//
+// Adapted principle (not copied code): a relative date expression in a fact
+// line is only useful to the read side if it is grounded in the session's
+// own timestamp. For each line of an entry whose session date (event_date)
+// is known, relative expressions ("yesterday", "three days ago",
+// "last Monday", "in two weeks", ...) are resolved against that date and
+// the resulting absolute ISO date is appended inline as ` [YYYY-MM-DD]`.
+// The original wording is never rewritten; resolution is purely additive,
+// deterministic, and language-general calendar arithmetic (no LLM, no
+// benchmark-specific phrase tables beyond the generic relative-date
+// grammar below). Lines that already carry the resolved ISO date, and the
+// session header line, are left untouched.
+// ---------------------------------------------------------------------------
+
+fn num_word_value(w: &str) -> Option<i64> {
+    match w {
+        "a" | "an" | "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        _ => w.parse::<i64>().ok().filter(|v| *v > 0),
+    }
+}
+
+fn add_months_clamped(d: SimpleDate, months: i64) -> SimpleDate {
+    let total = (d.year as i64) * 12 + (d.month as i64 - 1) + months;
+    let y = total.div_euclid(12) as i32;
+    let m = (total.rem_euclid(12) + 1) as u32;
+    let day = d.day.min(SimpleDate::days_in_month(y, m));
+    SimpleDate { year: y, month: m, day }
+}
+
+fn shift_by_unit(d: SimpleDate, n: i64, unit: &str) -> SimpleDate {
+    match unit {
+        "day" => d.add_days(n),
+        "week" => d.add_days(7 * n),
+        "month" => add_months_clamped(d, n),
+        "year" => add_months_clamped(d, 12 * n),
+        _ => d,
+    }
+}
+
+/// Weekday of a date, Monday = 0 .. Sunday = 6 (1970-01-01 was a Thursday).
+fn weekday_mon0(d: SimpleDate) -> i64 {
+    (d.to_days() + 3).rem_euclid(7)
+}
+
+fn weekday_num(name: &str) -> Option<i64> {
+    match name {
+        "monday" | "mon" => Some(0),
+        "tuesday" | "tue" | "tues" => Some(1),
+        "wednesday" | "wed" => Some(2),
+        "thursday" | "thu" | "thur" | "thurs" => Some(3),
+        "friday" | "fri" => Some(4),
+        "saturday" | "sat" => Some(5),
+        "sunday" | "sun" => Some(6),
+        _ => None,
+    }
+}
+
+/// Resolve every relative date expression in `line` against `session` and
+/// append the grounded ISO dates inline. Returns the (possibly unchanged)
+/// line plus how many dates were appended.
+pub fn resolve_relative_dates(line: &str, session: SimpleDate) -> (String, usize) {
+    static REL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = REL_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(day before yesterday|yesterday|tomorrow|last night|(?:last|next)\s+(?:week|month|year)|(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:days?|weeks?|months?|years?)\s+ago|in\s+(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:days?|weeks?|months?|years?)|(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:days?|weeks?|months?|years?)\s+later|(?:last|next|this)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun))\b",
+        )
+        .unwrap()
+    });
+    let mut resolved: Vec<String> = Vec::new();
+    for m in re.find_iter(line) {
+        let expr = m.as_str().to_ascii_lowercase();
+        let toks: Vec<&str> = expr.split_whitespace().collect();
+        let target: Option<SimpleDate> = match toks.as_slice() {
+            ["day", "before", "yesterday"] => Some(session.add_days(-2)),
+            ["yesterday"] | ["last", "night"] => Some(session.add_days(-1)),
+            ["tomorrow"] => Some(session.add_days(1)),
+            ["last", "week"] => Some(session.add_days(-7)),
+            ["next", "week"] => Some(session.add_days(7)),
+            ["last", "month"] => Some(add_months_clamped(session, -1)),
+            ["next", "month"] => Some(add_months_clamped(session, 1)),
+            ["last", "year"] => Some(add_months_clamped(session, -12)),
+            ["next", "year"] => Some(add_months_clamped(session, 12)),
+            [n, unit, "ago"] => num_word_value(n)
+                .map(|v| shift_by_unit(session, -v, unit.trim_end_matches('s'))),
+            ["in", n, unit] => num_word_value(n)
+                .map(|v| shift_by_unit(session, v, unit.trim_end_matches('s'))),
+            [n, unit, "later"] => num_word_value(n)
+                .map(|v| shift_by_unit(session, v, unit.trim_end_matches('s'))),
+            [which, wd] => weekday_num(wd).map(|want| {
+                let cur = weekday_mon0(session);
+                match *which {
+                    // strictly before / strictly after the session day
+                    "last" => {
+                        let back = (cur - want).rem_euclid(7);
+                        session.add_days(-if back == 0 { 7 } else { back })
+                    }
+                    "next" => {
+                        let fwd = (want - cur).rem_euclid(7);
+                        session.add_days(if fwd == 0 { 7 } else { fwd })
+                    }
+                    // "this <weekday>": that weekday of the session's own week
+                    _ => session.add_days(want - cur),
+                }
+            }),
+            _ => None,
+        };
+        if let Some(d) = target {
+            let iso = d.to_iso();
+            if !line.contains(&iso) && !resolved.contains(&iso) {
+                resolved.push(iso);
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return (line.to_string(), 0);
+    }
+    let n = resolved.len();
+    let suffix: Vec<String> = resolved.iter().map(|d| format!("[{}]", d)).collect();
+    (format!("{} {}", line.trim_end(), suffix.join(" ")), n)
+}
+
+/// Apply `resolve_relative_dates` to every non-header line of a distilled
+/// body, grounded in the entry's session date. Returns (body, n_dates).
+pub fn resolve_body_dates(body: &str, session_iso: &str) -> (String, usize) {
+    let session = match SimpleDate::from_iso(session_iso) {
+        Some(d) => d,
+        None => return (body.to_string(), 0),
+    };
+    let mut total = 0usize;
+    let mut out: Vec<String> = Vec::new();
+    for (idx, line) in body.lines().enumerate() {
+        if idx == 0 && (line.trim_start().starts_with('[') || line.trim_start().starts_with('#')) {
+            out.push(line.to_string());
+            continue;
+        }
+        let (nl, n) = resolve_relative_dates(line, session);
+        total += n;
+        out.push(nl);
+    }
+    (out.join("\n"), total)
 }
 
 /// General-purpose reverse hypernym facet ontology:
@@ -730,6 +885,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut as_json = false;
     let mut include_all = false;
     let mut aggregate = false;
+    let mut resolve_dates = false;
     let mut max_keywords: usize = 24;
 
     let mut i = 0;
@@ -739,6 +895,7 @@ pub fn run(args: &[String]) -> i32 {
             "--json" => as_json = true,
             "--all" => include_all = true,
             "--aggregate" => aggregate = true,
+            "--resolve-dates" => resolve_dates = true,
             "--max-keywords" => {
                 i += 1;
                 if i >= args.len() {
@@ -755,7 +912,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: neveremem distill <memory-repo> [--all] [--aggregate] [--max-keywords 24] [--dry-run] [--json]"
+                    "usage: neveremem distill <memory-repo> [--all] [--aggregate] [--resolve-dates] [--max-keywords 24] [--dry-run] [--json]"
                 );
                 return 0;
             }
@@ -807,6 +964,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut chars_before_total = 0usize;
     let mut chars_after_total = 0usize;
     let mut added_dates = 0usize;
+    let mut resolved_dates_total = 0usize;
     let mut added_keywords_total = 0usize;
     let mut agg_episodes: Vec<(String, String, String)> = Vec::new();
 
@@ -825,9 +983,8 @@ pub fn run(args: &[String]) -> i32 {
             continue;
         }
 
-        let new_body = distill_body(&body);
+        let mut new_body = distill_body(&body);
         chars_before_total += body.len();
-        chars_after_total += new_body.len();
 
         // Populate event_date from header line if missing
         let mut date_added = false;
@@ -840,6 +997,17 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         let edate = fm_get_str(&fm, "event_date").to_string();
+
+        // Opt-in temporal grounding: resolve relative date expressions in
+        // the body against the session date and append absolute ISO dates.
+        if resolve_dates && !edate.is_empty() {
+            let (resolved_body, n_resolved) = resolve_body_dates(&new_body, &edate);
+            if n_resolved > 0 {
+                resolved_dates_total += n_resolved;
+                new_body = resolved_body;
+            }
+        }
+        chars_after_total += new_body.len();
         if aggregate && etype == "episode" && !eid.is_empty() {
             agg_episodes.push((eid, edate, new_body.clone()));
         }
@@ -898,7 +1066,7 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     if as_json {
-        let out = json!({
+        let mut out = json!({
             "updated": updated_count,
             "added_dates": added_dates,
             "added_keywords": added_keywords_total,
@@ -909,7 +1077,24 @@ pub fn run(args: &[String]) -> i32 {
             "agg_merged": agg_stats.facts_merged,
             "dry_run": dry_run,
         });
+        if resolve_dates {
+            out["resolved_dates"] = json!(resolved_dates_total);
+        }
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else if resolve_dates {
+        println!(
+            "distilled={} added_dates={} added_keywords={} agg_cards={} agg_facts={} agg_merged={} chars={}->{} dry_run={} resolved_dates={}",
+            updated_count,
+            added_dates,
+            added_keywords_total,
+            agg_stats.cards_written,
+            agg_stats.facts_total,
+            agg_stats.facts_merged,
+            chars_before_total,
+            chars_after_total,
+            dry_run,
+            resolved_dates_total
+        );
     } else {
         println!(
             "distilled={} added_dates={} added_keywords={} agg_cards={} agg_facts={} agg_merged={} chars={}->{} dry_run={}",
@@ -963,6 +1148,50 @@ mod tests {
         assert_eq!(clauses.len(), 2);
         assert!(clauses[0].contains("never drink coffee"));
         assert!(clauses[1].contains("2 pottery classes") && clauses[1].contains("東京"));
+    }
+
+    #[test]
+    fn resolve_relative_dates_grounds_against_session_date() {
+        // 2023-05-10 was a Wednesday.
+        let s = SimpleDate::from_iso("2023-05-10").unwrap();
+        let (l, n) = resolve_relative_dates("Alice: I went to the lake yesterday.", s);
+        assert_eq!(n, 1);
+        assert!(l.ends_with("[2023-05-09]"), "{}", l);
+        let (l, n) = resolve_relative_dates("Bob: We met three days ago and again last week.", s);
+        assert_eq!(n, 2);
+        assert!(l.contains("[2023-05-07]") && l.contains("[2023-05-03]"), "{}", l);
+        let (l, n) = resolve_relative_dates("Alice: The trip is in two weeks.", s);
+        assert_eq!(n, 1);
+        assert!(l.contains("[2023-05-24]"), "{}", l);
+        let (l, n) = resolve_relative_dates("Bob: I called her last Monday.", s);
+        assert_eq!(n, 1);
+        assert!(l.contains("[2023-05-08]"), "{}", l);
+        let (l, n) = resolve_relative_dates("Alice: See you next Friday!", s);
+        assert_eq!(n, 1);
+        assert!(l.contains("[2023-05-12]"), "{}", l);
+        let (l, n) = resolve_relative_dates("Bob: A month ago I moved here.", s);
+        assert_eq!(n, 1);
+        assert!(l.contains("[2023-04-10]"), "{}", l);
+        // No relative expression -> unchanged; original wording never rewritten.
+        let (l, n) = resolve_relative_dates("Alice: I moved to Oslo in March.", s);
+        assert_eq!(n, 0);
+        assert_eq!(l, "Alice: I moved to Oslo in March.");
+        // Already grounded -> no duplicate annotation.
+        let (l, n) = resolve_relative_dates("Alice: It happened yesterday [2023-05-09].", s);
+        assert_eq!(n, 0);
+        assert_eq!(l.matches("2023-05-09").count(), 1);
+    }
+
+    #[test]
+    fn resolve_body_dates_skips_header_and_bad_session_date() {
+        let body = "[Session 1: 10 May, 2023]\nAlice: I saw him yesterday.";
+        let (out, n) = resolve_body_dates(body, "2023-05-10");
+        assert_eq!(n, 1);
+        assert!(out.lines().next().unwrap().starts_with("[Session 1:"));
+        assert!(out.contains("[2023-05-09]"));
+        let (out2, n2) = resolve_body_dates(body, "not-a-date");
+        assert_eq!(n2, 0);
+        assert_eq!(out2, body);
     }
 
     #[test]
