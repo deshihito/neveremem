@@ -1,10 +1,13 @@
 # neveremem
 
-LLM に長期記憶を持たせるための構造仕様。
+LLM に長期記憶を持たせるための構造仕様と、読み側検索エンジン。
 記憶はモデル自身が会話の後に書き込み、編集する。読み手は未来の同じモデルである。
 
-エンジンではない。成果物は記憶リポジトリ（Git 管理できるファイル群）と、
-読み書きの手順だけである。
+書き側の成果物は記憶リポジトリ（Git 管理できるファイル群）と読み書きの手順。
+読み側は `engine/` の検索エンジンが担う: sahenjp の ChronoState
+（旧 ChronoResonance、MIT）を土台に、100tok 級の極小予算向け micro tier を
+追加したもので、全量実測 100tok で LoCoMo TURN 0.719 / LongMemEval-S TURN 0.806
+（上流ベースライン 0.669 / 0.754、予算超過ゼロ）。詳細は `engine/README.md`。
 
 ## 問題意識
 
@@ -55,6 +58,9 @@ LLM に長期記憶を持たせるための構造仕様。
 - `examples/multi/` — 複数想定の実例（2人のユーザーがいるチャンネルの記憶）
 - `examples/persona/` — ペルソナ向けプロファイルの実例（核の層・気分・関係）
 - `tests/` — Rust 単体・仕様テスト（`cargo test`）および CLI end-to-end テスト（`python3 -m pytest tests/ -q`）
+- `engine/` — 読み側検索エンジン（Python）。sahenjp の ChronoState（MIT、
+  `engine/NOTICE`・`engine/LICENSE`）ベース＋100tok micro tier。
+  実測と使い方は `engine/README.md`
 
 統合（書き側）はモデルが `PROMPT.md` の書き側プロンプトでエントリを編集し、
 直後に `neveremem index` と `neveremem validate`（または `neveremem gate`）を回して閉じる。判断はモデル、
