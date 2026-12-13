@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "neveremem-engine"
+version = "0.2.0"
+description = "neveremem retrieval engine: ChronoState (sahenjp, MIT) base with a 100-token micro tier"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+  "regex>=2024.11.6",
+  "nltk>=3.9.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/deshihito/neveremem"
+Repository = "https://github.com/deshihito/neveremem"
+
+[project.optional-dependencies]
+tokens = ["tiktoken>=0.9.0", "tokenizers>=0.21.0", "transformers>=4.48.0"]
+test = ["pytest>=8.0.0"]
+
+[project.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memsearch"]

@@ -1,0 +1,15 @@
+NOTICE
+
+This repository is based on ChronoState (formerly ChronoResonance),
+created by sahenjp and released under the MIT License.
+
+  Original project: https://github.com/sahenjp/chronostate
+  Imported at commit: 381e1165c5fe65d64427b07fb177c3f9354abafe
+  ("Update benchmark documentation for measured retrieval results", 2026-12-09)
+  Copyright (c) 2026 sahenjp — see the LICENSE file in this repository,
+  which is reproduced unchanged from the original project.
+
+All original code, documentation, and assets remain the work of the
+original author unless a later commit in this repository states
+otherwise. Modifications made in this repository are listed in FORK.md
+and in the git history on top of the imported commit.
