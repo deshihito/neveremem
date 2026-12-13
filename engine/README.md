@@ -1,4 +1,4 @@
-# neveremem engine（ChronoState ベース / 100tok 仕様）
+# neveremem engine（2ティア: ChronoState ベース 100tok / MemoryIndex 250tok 以上）
 
 neveremem の読み側検索エンジン。sahenjp の ChronoState（旧 ChronoResonance、
 MIT License）を土台に、100tok 級の極小予算向けティア（micro tier）を追加したもの。
@@ -46,3 +46,57 @@ python3 -m pytest tests/ -q   # 164 passed / 3 skipped
 ベンチ再現は `scripts/bench_checkpoint.py`（質問単位チェックポイント付き）と
 `subsets/dev200.json`（seed=42 層化サブセット）を使う。データセットは
 `scripts/download_datasets.py` で取得する（リポジトリには含めない）。
+
+## MemoryIndex ティア（Rust、250tok 以上）
+
+`src/memory.rs` の `MemoryIndex` は、Babelea（deshihito/Babelea、MIT、
+同著者）の検索エンジン v10（commit `7887fc0`）だけを抜いて移植したもの。
+アルゴリズム・設定・重みは無変更で、依存する `normalize` / `resolve` /
+`tokenizer` と、エンジンが使う型だけに絞った `fact` を同梱する。
+Babelea の fact store・atomize・pack 等の知識層は含まない。
+neveremem の保存形式・書き側も変更していない。
+
+仕組み: 書き時に日付正規化・話者ロール解析・形態素 stem（4-pass stemmer、
+不規則動詞 lemma、ハイフン複合語）+ bigram + セッション暦日を索引し、
+クエリ時に stem BM25、OOV fuzzy/prefix 回復、concept 展開、bigram 近接、
+日付ウィンドウ照合、隣接ターン共鳴（±1/±2）、session gating、rare-stem
+bridge（2-hop）、話者ロール帰属を合成して、submodular coverage で
+ターンあたり ≤8tok の抜粋を予算内に詰める。
+
+### 実測（全量、o200k、空 gold 除外: LoCoMo n=1,977 / LongMemEval-S n=479）
+
+| 予算 | LoCoMo TURN | MEAN | SESSION | LME-S TURN | MEAN | SESSION |
+|---|---:|---:|---:|---:|---:|---:|
+| 100tok | 71.6 | 76.3 | 85.9 | 83.3 | 89.2 | 89.8 |
+| 250tok | 79.8 | 84.6 | 91.1 | 95.0 | 97.0 | 96.8 |
+| 500tok | 86.1 | 90.3 | 95.3 | 99.6 | 99.6 | 98.2 |
+
+500tok は Babelea SPEC §13.3 の同条件再測定と完全一致（移植の忠実性確認）。
+カテゴリ別 500tok TURN: LoCoMo C1 MH 45.2 / C2 Temp 90.6 / C3 OD 59.6 /
+C4 SH 95.5 / C5 ADV 96.4、LME-S SSU 100 / SSA 100 / SSP 96.7 /
+Multi 100 / Temp 99.2 / KU 100。
+
+注意（数字の読み方）:
+
+- 予算会計が ChronoState ティアと違う。MemoryIndex は ≤8tok の抜粋だけを
+  詰め、セッションヘッダ・話者名を予算に数えない。TURN は証拠ターンが
+  入っているかを見る指標なので、本数を多く詰める分だけ有利になる。
+  読める文脈量や回答品質の実測ではない。
+- 重みは LoCoMo / LongMemEval-S を見ながら反復調整された値で、未知の
+  コーパスへの汎化は未証明。
+- 100tok では micro tier（LoCoMo 0.719 / LME-S 0.806、ただし分母は
+  n=1,986 / 500 表記で空 gold の扱いが異なる）と優劣が割れるため、
+  100tok 級は従来どおり ChronoState micro tier が担う。
+- eval TSV のターン本文に話者接頭辞（`Caroline: ...`）を付けると
+  500tok LoCoMo は 88.9 / 92.7 / 95.9 まで上がる。Babelea のコミット
+  記録値 88.8 / 92.7 / 95.9 はこの形式だったとみられ、§13.3 の
+  86.1 との差はこれで説明がつく。上の表は接頭辞なし形式の値。
+
+### 再現
+
+```bash
+python3 engine/scripts/download_datasets.py   # データ取得（リポジトリ外）
+python3 engine/scripts/make_mem_eval_tsv.py <data_dir> <out_dir>
+cargo run --release --example mem_retrieval_bench -- \
+  <out_dir>/locomo_eval.tsv <out_dir>/lme_eval.tsv out.json 500
+```

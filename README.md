@@ -4,10 +4,14 @@ LLM に長期記憶を持たせるための構造仕様と、読み側検索エ�
 記憶はモデル自身が会話の後に書き込み、編集する。読み手は未来の同じモデルである。
 
 書き側の成果物は記憶リポジトリ（Git 管理できるファイル群）と読み書きの手順。
-読み側は `engine/` の検索エンジンが担う: sahenjp の ChronoState
-（旧 ChronoResonance、MIT）を土台に、100tok 級の極小予算向け micro tier を
-追加したもので、全量実測 100tok で LoCoMo TURN 0.719 / LongMemEval-S TURN 0.806
-（上流ベースライン 0.669 / 0.754、予算超過ゼロ）。詳細は `engine/README.md`。
+読み側の検索エンジンは2ティアある。100tok 級の極小予算は `engine/` の
+Python エンジン（sahenjp の ChronoState、旧 ChronoResonance、MIT を土台に
+micro tier を追加。全量実測 100tok で LoCoMo TURN 0.719 /
+LongMemEval-S TURN 0.806）。250tok 以上は Rust の `src/memory.rs`
+（MemoryIndex。Babelea の検索エンジン v10 をそのまま移植したもので、
+500tok 実測 LoCoMo TURN 86.1% / LongMemEval-S TURN 99.6%。ただし
+≤8tok 抜粋のみを詰め、セッションヘッダ・話者名を予算に数えない
+会計である点に注意）。詳細と再現手順は `engine/README.md`。
 
 ## 問題意識
 
@@ -58,9 +62,14 @@ LLM に長期記憶を持たせるための構造仕様と、読み側検索エ�
 - `examples/multi/` — 複数想定の実例（2人のユーザーがいるチャンネルの記憶）
 - `examples/persona/` — ペルソナ向けプロファイルの実例（核の層・気分・関係）
 - `tests/` — Rust 単体・仕様テスト（`cargo test`）および CLI end-to-end テスト（`python3 -m pytest tests/ -q`）
-- `engine/` — 読み側検索エンジン（Python）。sahenjp の ChronoState（MIT、
-  `engine/NOTICE`・`engine/LICENSE`）ベース＋100tok micro tier。
+- `engine/` — 読み側検索エンジン 100tok ティア（Python）。sahenjp の
+  ChronoState（MIT、`engine/NOTICE`・`engine/LICENSE`）ベース＋micro tier。
   実測と使い方は `engine/README.md`
+- `src/memory.rs` ほか — 読み側検索エンジン 250tok 以上ティア（Rust、
+  MemoryIndex）。Babelea（deshihito/Babelea、MIT、同著者）commit `7887fc0`
+  の検索エンジンだけを移植したもの（fact store 等の知識層は含まない）。
+  ベンチは `examples/mem_retrieval_bench.rs`、eval TSV 生成は
+  `engine/scripts/make_mem_eval_tsv.py`
 
 統合（書き側）はモデルが `PROMPT.md` の書き側プロンプトでエントリを編集し、
 直後に `neveremem index` と `neveremem validate`（または `neveremem gate`）を回して閉じる。判断はモデル、
