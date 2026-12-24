@@ -1,82 +1,126 @@
 # neveremem
 
-LLM に長期記憶を持たせるための構造仕様と、読み側検索エンジン。
-記憶はモデル自身が会話の後に書き込み、編集する。読み手は未来の同じモデルである。
+LLM の長期記憶のための保存形式の仕様と、その読み書きに使う道具。
+記憶は Markdown ファイルの集まり（記憶リポジトリ）として持ち、モデル自身が
+会話の後にエントリを書き換える。索引生成・検証・検索・減衰などの機械仕事は
+決定的な CLI が行う。
 
-書き側の成果物は記憶リポジトリ（Git 管理できるファイル群）と読み書きの手順。
-読み側の検索エンジンは2ティアある。100tok 級の極小予算は `engine/` の
-Python エンジン（sahenjp の ChronoState、旧 ChronoResonance、MIT を土台に
-micro tier を追加。全量実測 100tok で LoCoMo TURN 0.719 /
-LongMemEval-S TURN 0.806）。250tok 以上は Rust の `src/memory.rs`
-（MemoryIndex。Babelea の検索エンジン v10 をそのまま移植したもので、
-500tok 実測 LoCoMo TURN 86.1% / LongMemEval-S TURN 99.6%。ただし
-≤8tok 抜粋のみを詰め、セッションヘッダ・話者名を予算に数えない
-会計である点に注意）。詳細と再現手順は `engine/README.md`。
+## 構成
 
-## 問題意識
+- `SPEC.md` — 保存形式の仕様（レイアウト、エントリ型、frontmatter、索引、注入、統合、減衰）
+- `PROMPT.md` — モデルに渡す文面（読み側の注入形式と書き側の手順）。モデルに渡るのはこれだけ
+- `src/` — Rust 実装。単一バイナリ `neveremem`（下記 CLI）と、読み側検索エンジン `MemoryIndex`（`src/memory.rs`）
+- `engine/` — 読み側検索エンジンの Python 実装（100tok 級の予算向け）。sahenjp の ChronoState（MIT）を土台に micro tier を追加したもの。詳細は `engine/README.md`
+- `examples/mini/` `examples/multi/` `examples/persona/` — 記憶リポジトリの実例
+- `multi.md` `emotion.md` `relations.md` `self.md` `fatrag.md` — 任意プロファイル（複数想定、感情、人物関係、自己設定、fatrag 連携）
+- `eval/` — 評価ハーネス（想起・言及率の計測、LoCoMo 形式の計測）
+- `tests/` — Rust テストと Python の CLI テスト
 
-- 指示文で「覚えろ」「思い出せ」と書くと、モデルは指示への追従を優先し、
-  記憶を自分のものではなく参照データとして扱う（「覚えています」「前回おっしゃった」
-  と、覚えたこと自体をわざわざ話に出す挙動になる）。
-- 対策は規則を足すことではない。記憶の**形式と構造**で、効き方を決める。
-  プロンプトに渡るのは読み書きの機械的手順だけで、行動規則は置かない。
+## 使い方
 
-## 設計原則
+ビルド:
 
-- **状態として持つ**: 記憶エントリは命令形で書かない。事実・出来事・意思は
-  すべて一人称の宣言文（状態の記述）として書く。モデルは命令に従うのではなく、
-  自分の状態を読んで振る舞う。
-- **意思も記憶の一部**: 継続中の関心・約束・意図を、事実と同じ形式の
-  エントリとして持つ（`SPEC.md` の intention）。次回以降の挙動は
-  指示ではなくこの状態から出る。
-- **メタデータは機械専用**: id・日付・重要度は索引と整理のためのもので、
-  注入時には剥がす。モデルに渡るのは本文だけであり、引用対象の形をしない。
-- **編集が原則、追記は例外**: 矛盾する新しい情報は、新規エントリではなく
-  既存エントリの書き換えで処理する。記憶は育つもので、ログではない。
-- **機械仕事は決定的処理**: 索引生成・減衰計算・重複候補の列挙はスクリプトが
-  行い、モデルの仕事は判断と記述だけに限る。
-- **プロンプトは最低限**: 読み側・書き側とも、モデルに渡す文面は
-  `PROMPT.md` にある分だけ。それ以外に恒常的な指示文を持たない。
+```bash
+cargo build --release   # target/release/neveremem
+```
 
-## ファイル
+実例リポジトリで動かす:
 
-- `SPEC.md` — 構造仕様（保存形式、エントリ型、索引、注入、統合、減衰）
-- `PROMPT.md` — モデルに渡す文面のすべて（読み側の注入形式と書き側の手順）
-- `Cargo.toml` / `src/` — 機械仕事の Rust 実装（単一バイナリ `neveremem`、`cargo build --release` でビルド）
-  - `neveremem index`（`src/build_index.rs`） — frontmatter から `index.json` と `INDEX.md` を機械生成する（件数・文字数上限での下位索引分割および任意 `parent` による最大 2 段の階層索引に対応）
-  - `neveremem validate`（`src/validate.rs`） — 形式の決定的検証（必須フィールド、型、related の実在、重複 id、`parent` / `keywords` 形式、`--check-locked` で核の改変検知）
-  - `neveremem inject`（`src/inject.rs`） — 注入テキストの生成（多言語 BM25＋任意 `keywords` の OR 加点 / `--profile roleplay|agent` / `--query` 発話全文 / 決定的 2 段 PRF / `event_date` 時間ブースト / `archive/` フォールバック / `--fatrag` 静的知識統合、frontmatter とラベルは付けない）
-  - `neveremem ls` / `search` / `get`（`src/browse.rs`） — エージェント用途向けの段階的オンデマンド参照 CLI（階層索引閲覧・BM25+`keywords` メタデータ検索・frontmatter 全剥がし本文取得）
-  - `neveremem decay`（`src/decay.rs`） — 減衰と archive 移動（べき等な日付計算、`--defer-distill-days` による蒸留猶予対応）
-  - `neveremem duplicates`（`src/find_duplicates.rs`） — 同一型・同一 subject の重複／矛盾候補ペアを機械列挙する（多言語トークン Jaccard）
-  - `neveremem prepare`（`src/prepare_consolidate.rs`） — 統合前に会話と関連する既存エントリ候補を全件から決定的に抽出する（`INDEX.md` 溢れ対策）
-  - `neveremem gate`（`src/consolidate_gate.rs`） — 統合直後の検証・索引再生成・共起 `related` 自動補完（`--auto-link-related`）・重複検知・失敗時ロールバックを一括実行するゲート
-- `eval/` — 仕様の検証ベンチマーク（`eval/run_eval.py`：想起・無言及・更新・自己設定言及率、`eval/run_locomo.py`：LoCoMo 形式 token-F1 / BLEU-1・ablation 計測）
-- `multi.md` — 複数想定プロファイル（複数の人がいる場での subject の取り方と
-  注入時の audience フィルタ）
-- `emotion.md` / `relations.md` / `self.md` — 任意プロファイル
-  （感情・人物関係・自己設定。いずれもプロンプトへの追加はなく、
-  エントリの置き方と既存フィールドだけで実現する）
-- `fatrag.md` — `fatrag` 連携プロファイル（静的知識の受け皿と動的記憶の統合注入）
-- `examples/mini/` — エントリ6件の実例リポジトリ
-- `examples/multi/` — 複数想定の実例（2人のユーザーがいるチャンネルの記憶）
-- `examples/persona/` — ペルソナ向けプロファイルの実例（核の層・気分・関係）
-- `tests/` — Rust 単体・仕様テスト（`cargo test`）および CLI end-to-end テスト（`python3 -m pytest tests/ -q`）
-- `engine/` — 読み側検索エンジン 100tok ティア（Python）。sahenjp の
-  ChronoState（MIT、`engine/NOTICE`・`engine/LICENSE`）ベース＋micro tier。
-  実測と使い方は `engine/README.md`
-- `src/memory.rs` ほか — 読み側検索エンジン 250tok 以上ティア（Rust、
-  MemoryIndex）。Babelea（deshihito/Babelea、MIT、同著者）commit `7887fc0`
-  の検索エンジンだけを移植したもの（fact store 等の知識層は含まない）。
-  ベンチは `examples/mem_retrieval_bench.rs`、eval TSV 生成は
-  `engine/scripts/make_mem_eval_tsv.py`
+```bash
+./target/release/neveremem validate examples/mini
+# entries=6 warnings=0 failures=0
 
-統合（書き側）はモデルが `PROMPT.md` の書き側プロンプトでエントリを編集し、
-直後に `neveremem index` と `neveremem validate`（または `neveremem gate`）を回して閉じる。判断はモデル、
-機械仕事はバイナリ、という分担である。
+./target/release/neveremem inject examples/mini 京都
+# キーワードに関連するエントリ本文と active な intention が、
+# frontmatter・ラベルなしの本文だけで出力される
+```
 
-## fatrag との違い
+読み側は `inject` の出力をそのままプロンプトに入れる。書き側は、会話の後に
+モデルが `PROMPT.md` の書き側手順でエントリを編集し、最後に
+`neveremem gate <memory-repo>`（検証・索引再生成・重複検知・失敗時ロールバック）
+を回して閉じる。
 
-fatrag は静的な知識の受け皿（検索が役割）であり、書き手は構築エージェント、
-中身は変わらない。neveremem は動的な記憶であり、書き手は会話したモデル自身、
-中身は会話のたびに編集され、古い記憶は減衰し、意思を含む。
+### CLI
+
+| コマンド | 用途 |
+|---|---|
+| `index <repo>` | frontmatter から `index.json` と `INDEX.md` を生成する |
+| `validate <repo> [--check-locked]` | 形式の検証（必須フィールド、型、related の実在、重複 id 等） |
+| `inject <repo> [options] [keywords...]` | 注入テキストの生成。`--query <発話>`、`--profile roleplay\|agent`、`--max-tokens N`、`--fatrag <dir>` 等 |
+| `ls <repo>` / `search <repo> <query>` / `get <repo> <id>...` | 索引の閲覧、検索、本文取得（`--json` 対応） |
+| `prepare <repo> (--text <str> \| --file <path>)` | 統合前に関連する既存エントリ候補を抽出する |
+| `gate <repo>` | 統合直後の検証・索引再生成・重複検知・ロールバックを一括実行する |
+| `duplicates <repo>` | 同一型・同一 subject の重複／矛盾候補ペアを列挙する |
+| `decay <repo> [--dry-run]` | 減衰を適用し、古いエントリを `archive/` へ移す |
+| `distill <repo>` | episode から fact への蒸留候補を処理する |
+
+各コマンドのオプションは `neveremem <command> --help` で確認できる。
+
+## 記憶リポジトリの形式
+
+```
+<memory-repo>/
+  INDEX.md        上位索引（機械生成）
+  index.json      機械可読索引（機械生成）
+  entries/
+    <entry-id>.md   記憶エントリ（1ファイル = 1エントリ）
+  archive/          減衰して退避したエントリ
+```
+
+エントリは Markdown + frontmatter。frontmatter は機械専用で、注入時には剥がされ、
+モデルに渡るのは本文だけ。
+
+```markdown
+---
+id: counterpart-likes-spicy
+type: fact
+subject: counterpart
+updated: 2026-12-06
+salience: 3
+status: active
+related: [trip-kyoto-plan]
+---
+
+相手は辛い物が好きだ。激辛は避ける。
+```
+
+型は3つ。`fact`（安定した知識）、`episode`（出来事）、
+`intention`（継続中の関心・約束・次にやるつもりのこと）。
+本文は一人称の宣言文で書く。詳細は `SPEC.md`。
+
+## 読み側検索エンジンと実測
+
+会話履歴から証拠ターンを小さいトークン予算で引くための検索エンジンが2つある。
+指標 TURN は「証拠ターンが予算内に含まれている割合」で、回答品質の実測ではない。
+
+- 100tok 級: `engine/` の Python エンジン（ChronoState ベース + micro tier）。
+  全量実測（o200k）で 100tok 予算時 LoCoMo TURN 0.719（n=1,986）、
+  LongMemEval-S TURN 0.806（n=500）。予算超過 0 件。
+- 250tok 以上: `src/memory.rs` の `MemoryIndex`（Rust）。
+  Babelea の検索エンジン v10（commit `7887fc0`）を移植したもの。
+  全量実測（o200k、空 gold 除外）で 500tok 予算時 LoCoMo TURN 86.1%（n=1,977）、
+  LongMemEval-S TURN 99.6%（n=479）。
+
+注意:
+
+- 2つのエンジンは予算の数え方が違う。`MemoryIndex` は ≤8tok の抜粋だけを詰め、
+  セッションヘッダと話者名を予算に数えないため、同じ予算でも入る本数が多い。
+  数字を直接比べることはできない。
+- `MemoryIndex` の重みは LoCoMo / LongMemEval-S を見ながら調整された値で、
+  未知のコーパスへの汎化は未証明。
+- LLM reader による回答 F1 は未実施。
+
+再現手順とカテゴリ別の数字は `engine/README.md`。
+
+## テスト
+
+```bash
+cargo test
+python3 -m pytest tests/ -q
+cd engine && pip install -e ".[tokens,test]" && python3 -m pytest tests/ -q
+```
+
+## ライセンス
+
+MIT（`LICENSE`）。`engine/` は上流 ChronoState の MIT ライセンスと帰属を
+`engine/NOTICE` / `engine/LICENSE` に保持している。
